@@ -1,0 +1,34 @@
+services:
+  cb-downloader:
+    build: .
+    image: cb-downloader:local
+    container_name: CB-downloader
+    ports:
+      - "18080:8000"
+    volumes:
+      # 账号库、临时工作目录仍统一放在 downloads/
+      - ./downloads:/app/downloads
+      # 三个站点的成品目录分开指定：左边是宿主机路径，右边固定不要改
+      - ${JM_OUTPUT_DIR:-./downloads/output}:/data/jm
+      - ${KMOE_OUTPUT_DIR:-./downloads/output}:/data/kmoe
+      - ${ZLIB_OUTPUT_DIR:-./downloads/output/zlib}:/data/zlib
+    environment:
+      TZ: Asia/Shanghai
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      # Z-Library 网关：默认会自动拉取官方最新域名，一般不用改。
+      # 全部不可达时可在这里手动指定可用网关/代理（逗号分隔）。
+      ZLIB_API_HOSTS: ${ZLIB_API_HOSTS:-}
+      ZLIB_DISCOVERY_HOSTS: ${ZLIB_DISCOVERY_HOSTS:-}
+      ZLIB_DOMAIN: ${ZLIB_DOMAIN:-}
+      # 空闲多少分钟后停掉后端（仅留 ~20MB 守护进程）；0 = 不休眠
+      IDLE_TIMEOUT_MINUTES: ${IDLE_TIMEOUT_MINUTES:-5}
+      JM_OUTPUT_DIR: /data/jm
+      KMOE_OUTPUT_DIR: /data/kmoe
+      ZLIB_OUTPUT_DIR: /data/zlib
+      # 可选：不想在网页里录入凭证时，也可以用环境变量预置（网页保存的值优先）
+      JM_USERNAME: ${JM_USERNAME:-}
+      JM_PASSWORD: ${JM_PASSWORD:-}
+      JM_COOKIES: ${JM_COOKIES:-}
+    mem_limit: 1g
+    restart: unless-stopped

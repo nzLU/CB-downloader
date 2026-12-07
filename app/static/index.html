@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>书漫下载器 CB-downloader</title>
+<style>
+:root {
+  --bg: #f6f7f9; --card: #ffffff; --fg: #1f2328; --muted: #6b7280;
+  --border: #dfe3e8; --accent: #2563eb; --accent-fg: #ffffff;
+  --ok: #15803d; --err: #b91c1c; --warn: #b45309;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111418; --card: #1a1f26; --fg: #e6e9ee; --muted: #9aa3af;
+    --border: #303743; --accent: #4f8cff; --accent-fg: #0b1220;
+    --ok: #4ade80; --err: #f87171; --warn: #fbbf24;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; padding: 24px 16px 48px; background: var(--bg); color: var(--fg);
+  font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+}
+.wrap { max-width: 920px; margin: 0 auto; }
+h1 { font-size: 20px; font-weight: 600; margin: 0 0 4px; }
+h2 { font-size: 15px; font-weight: 600; margin: 0 0 14px; }
+.sub { color: var(--muted); margin: 0 0 18px; font-size: 13px; }
+.card {
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: 12px; padding: 20px; margin-bottom: 16px;
+}
+label { display: block; font-size: 13px; margin-bottom: 6px; color: var(--muted); }
+.row { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; margin-top: 14px; }
+@media (max-width: 640px) { .row { grid-template-columns: 1fr; } }
+textarea, select, input {
+  width: 100%; padding: 10px 12px; border: 1px solid var(--border);
+  border-radius: 8px; background: var(--bg); color: var(--fg); font: inherit; outline: none;
+}
+textarea:focus, select:focus, input:focus { border-color: var(--accent); }
+textarea { min-height: 84px; resize: vertical; font-family: ui-monospace, Consolas, monospace; }
+button {
+  margin-top: 16px; padding: 10px 20px; border: 0; border-radius: 8px;
+  background: var(--accent); color: var(--accent-fg); font: inherit; cursor: pointer; font-weight: 600;
+}
+button:disabled { opacity: .5; cursor: not-allowed; }
+button.secondary { background: var(--bg); color: var(--fg); border: 1px solid var(--border); }
+button.small { margin: 0; padding: 5px 10px; font-size: 12px; font-weight: 400; }
+.badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; border: 1px solid var(--border); }
+.badge.queued { color: var(--warn); } .badge.running { color: var(--accent); }
+.badge.success { color: var(--ok); } .badge.failed { color: var(--err); }
+pre {
+  margin: 0; padding: 12px; max-height: 300px; overflow: auto; background: var(--bg);
+  border: 1px solid var(--border); border-radius: 8px;
+  font: 12px/1.6 ui-monospace, Consolas, monospace; white-space: pre-wrap; word-break: break-all;
+}
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+th { color: var(--muted); font-weight: 500; }
+a { color: var(--accent); text-decoration: none; } a:hover { text-decoration: underline; }
+.hint { color: var(--muted); font-size: 12px; margin-top: 8px; }
+.hidden { display: none; }
+details.card > summary { cursor: pointer; font-weight: 600; font-size: 15px; }
+.tabs { display: flex; gap: 6px; margin-bottom: 16px; }
+.tab {
+  padding: 7px 16px; border: 1px solid var(--border); border-radius: 999px;
+  background: var(--card); color: var(--muted); cursor: pointer; font-size: 13px;
+}
+.tab.active { border-color: var(--accent); color: var(--accent); }
+.auth-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 14px; }
+@media (max-width: 640px) { .auth-grid { grid-template-columns: 1fr; } }
+.auth-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.auth-actions button { margin-top: 12px; padding: 8px 14px; }
+.progress-wrap { margin: 12px 0 4px; }
+.progress-track { height: 10px; border-radius: 999px; background: var(--bg); border: 1px solid var(--border); overflow: hidden; }
+.progress-fill { height: 100%; width: 0; background: var(--accent); transition: width .4s ease; }
+.progress-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-top: 5px; }
+.vol-list { max-height: 190px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; margin-top: 10px; }
+.vol-item { display: flex; align-items: center; gap: 8px; padding: 3px 0; font-size: 13px; }
+.vol-item input { width: auto; }
+.vol-item span { flex: 1; }
+.vol-item small { color: var(--muted); }
+.tag { display: inline-block; padding: 0 7px; border-radius: 5px; background: var(--bg); border: 1px solid var(--border); font-size: 11px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>书漫下载器</h1>
+  <p class="sub">JM / KMoe 输出 CBZ；Z-Library 保留原始 EPUB/PDF 等格式。三个站点的成品目录可在 docker-compose.yml 中分别指定。<span id="envInfo"></span></p>
+
+  <details class="card" id="accountPanel">
+    <summary>账号管理（多站点，输入一次自动记住）</summary>
+    <div class="hint">凭证只保存在容器的 <code>downloads/.accounts.json</code>（权限 0600），界面只显示脱敏信息。密码登录成功后会把会话 Cookie 记下来，之后不用重复登录。</div>
+    <div class="auth-grid">
+      <div><label for="accSite">站点</label><select id="accSite"><option value="jm">JM 禁漫</option><option value="kmoe">KMoe</option><option value="zlib">Z-Library</option></select></div>
+      <div><label for="accMode">方式</label><select id="accMode"><option value="password">邮箱 / 用户名 + 密码</option><option value="cookies">浏览器 Cookie</option></select></div>
+      <div><label for="accLabel">备注（可选）</label><input id="accLabel" placeholder="例如：主力号"></div>
+      <div><label for="accUser">邮箱 / 用户名</label><input id="accUser" autocomplete="username"></div>
+      <div><label for="accPass">密码</label><input id="accPass" type="password" autocomplete="current-password"></div>
+      <div><label for="accCookies">Cookie</label><input id="accCookies" placeholder="AVS=xxx; ... 或整串 Cookie"></div>
+    </div>
+    <div class="auth-actions">
+      <button id="accSave" class="small">保存账号</button>
+      <button id="accTest" class="small secondary">测试登录</button>
+      <span id="accStatus" class="hint" style="margin:0"></span>
+    </div>
+    <table style="margin-top:14px">
+      <thead><tr><th>站点</th><th>备注</th><th>账号</th><th>凭证</th><th>状态</th><th>操作</th></tr></thead>
+      <tbody id="accountList"><tr><td colspan="6" class="hint">暂无账号</td></tr></tbody>
+    </table>
+  </details>
+
+  <div class="card">
+    <div class="tabs">
+      <div class="tab active" data-site="jm" id="tabJm">JM 禁漫</div>
+      <div class="tab" data-site="kmoe" id="tabKmoe">KMoe（koz.moe 等）</div>
+      <div class="tab" data-site="zlib" id="tabZlib">Z-Library</div>
+    </div>
+
+    <div id="jmPanel">
+      <label for="ids">车号（支持多个，空格 / 逗号 / 换行分隔；<code>p123</code> 表示章节）</label>
+      <textarea id="ids" placeholder="例如：123 456 p789"></textarea>
+      <div class="row">
+        <div><label for="idType">ID 类型</label><select id="idType"><option value="album">按本子（默认）</option><option value="photo">按章节</option></select></div>
+        <div><label for="format">输出格式</label><select id="format"><option value="cbz">CBZ 漫画归档</option><option value="jpg">JPG 图片（原目录树）</option><option value="webp">WEBP 原图（不转换）</option></select></div>
+      </div>
+      <div class="row" id="cbzOptions">
+        <div><label for="imageFormat">CBZ 包内图片</label><select id="imageFormat"><option value="jpg">JPG（推荐）</option><option value="webp">WEBP（体积更小）</option></select></div>
+        <div><label for="granularity">打包粒度</label><select id="granularity"><option value="album">整本一个包（保留章节文件夹）</option><option value="chapter">每章一个包</option></select></div>
+      </div>
+    </div>
+
+    <div id="kmoePanel" class="hidden">
+      <label for="kmoeRef">漫画链接或书号（例如 <code>https://koz.moe/c/18488.htm</code> 或 <code>18488</code>）</label>
+      <input id="kmoeRef" placeholder="粘贴详情页链接，或直接填书号">
+      <div class="row">
+        <div><label for="kmoeMirror">指定镜像（留空自动故障转移）</label><select id="kmoeMirror"><option value="">自动</option><option value="kxx.moe">kxx.moe</option><option value="kzz.moe">kzz.moe</option><option value="koz.moe">koz.moe</option></select></div>
+        <div><label>&nbsp;</label><button id="loadVolumes" class="small secondary">获取卷列表</button></div>
+      </div>
+      <div id="volBox" class="vol-list hidden"><div class="hint" id="volTitle"></div><div id="volItems"></div></div>
+      <div class="hint">KMoe 下载的是 EPUB，会自动按阅读顺序解包图片并输出标准 CBZ。账号有下载额度，每月 29 日 0 点（北京时间）刷新，请按需勾选卷。</div>
+    </div>
+
+    <div id="zlibPanel" class="hidden">
+      <div class="row">
+        <div><label for="zlibQuery">简单搜索（书名 / 作者 / ISBN）</label><input id="zlibQuery" placeholder="例如：Deep Work"></div>
+        <div><label for="zlibFormat">限定格式</label><select id="zlibFormat"><option value="epub">EPUB</option><option value="pdf">PDF</option><option value="mobi">MOBI</option><option value="azw3">AZW3</option><option value="fb2">FB2</option><option value="txt">TXT</option></select></div>
+      </div>
+      <button id="zlibSearch" class="small secondary">搜索书籍</button>
+      <button id="zlibDiag" class="small secondary">检测网关</button>
+      <div id="zlibDiagBox" class="vol-list hidden"><div class="hint" id="zlibDiagTitle"></div><div id="zlibDiagItems"></div></div>
+      <div id="zlibResults" class="vol-list hidden"><div class="hint" id="zlibResultTitle"></div><div id="zlibItems"></div></div>
+      <div style="margin-top:14px"><label for="zlibRef">或直接粘贴书籍链接 / ID</label><input id="zlibRef" placeholder="https://.../book/12345/abc 或 12345/abc"></div>
+      <div class="hint">Z-Library 下载后保留原始格式，不转换 CBZ。需要登录账号；搜索会按上面选择的格式过滤，默认 EPUB。</div>
+      <div class="hint">连不上时先点「检测网关」：会拉取官方最新域名并逐个测试（自动跳过会跳转到陌生域名的钓鱼站）。默认优先 <code>zlib.bz</code>，该域名实测国内可直连。<b>Z-Library 域名会不定期更换</b>，若哪天全部失效，在 <code>.env</code> 里设 <code>ZLIB_API_HOSTS=新域名</code> 并重建容器即可，不用改代码；实在不行再配代理 <code>HTTP_PROXY</code> / <code>HTTPS_PROXY</code>。</div>
+    </div>
+
+    <button id="submitBtn">开始下载</button>
+    <div class="hint">任务会自动排队、按顺序下载，可以连续提交多个作品。休眠后首次唤醒约 1 秒，属正常现象。</div>
+  </div>
+
+  <div class="card">
+    <h2>任务状态 <span id="statusBadge" class="badge">空闲</span></h2>
+    <div id="errorBox" class="hint hidden"></div>
+    <div class="progress-wrap" id="progressWrap">
+      <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+      <div class="progress-meta"><span id="progressLabel">等待任务</span><span id="progressText">0%</span></div>
+    </div>
+    <pre id="logs">等待任务...</pre>
+  </div>
+
+  <div class="card">
+    <h2>任务队列 <button id="refreshJobsBtn" class="small secondary" style="float:right">刷新</button></h2>
+    <table><thead><tr><th>序号</th><th>任务</th><th>状态</th><th>操作</th></tr></thead>
+      <tbody id="jobList"><tr><td colspan="4" class="hint">暂无任务</td></tr></tbody></table>
+  </div>
+
+  <div class="card">
+    <h2>已生成文件 <button id="refreshBtn" class="small secondary" style="float:right">刷新</button></h2>
+    <table><thead><tr><th>文件名</th><th>位置</th><th>大小</th><th>操作</th></tr></thead>
+      <tbody id="fileList"><tr><td colspan="4" class="hint">暂无文件</td></tr></tbody></table>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let pollTimer = null, currentJobId = null, currentSite = 'jm', kmoeDetail = null, zlibBooks = [];
+
+function siteLabel(site) {
+  return {jm:'JM', kmoe:'KMoe', zlib:'Z-Library'}[site] || site || 'JM';
+}
+
+function esc(text) {
+  return String(text == null ? '' : text).replace(/[&<>"']/g, c => (
+    {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]
+  ));
+}
+
+function fmtSize(n) {
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+  if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+  return n + ' B';
+}
+function setStatus(status, error) {
+  const badge = $('statusBadge');
+  badge.className = 'badge ' + (status || '');
+  badge.textContent = {queued:'排队中', running:'下载中', success:'已完成', failed:'失败'}[status] || '空闲';
+  $('errorBox').textContent = error || '';
+  $('errorBox').classList.toggle('hidden', !error);
+}
+function renderProgress(p) {
+  if (!p) return;
+  const pct = Math.max(0, Math.min(100, Number(p.percent) || 0));
+  $('progressFill').style.width = pct + '%';
+  $('progressText').textContent = pct + '%';
+  let label = p.label || '';
+  if (p.kind === 'album' && p.chapters) label = `第 ${p.chapter}/${p.chapters} 章 · ${label}`;
+  if (p.kind === 'kmoe' && p.volume_total) label = `第 ${p.volume_index}/${p.volume_total} 卷 · ${label}`;
+  if ((p.kind === 'bytes' || p.kind === 'zlib') && p.bytes_total) label += ` · ${fmtSize(p.bytes_done)}/${fmtSize(p.bytes_total)}`;
+  $('progressLabel').textContent = label || (pct ? '下载中' : '等待任务');
+}
+function toggleCbz() { $('cbzOptions').classList.toggle('hidden', $('format').value !== 'cbz'); }
+$('format').addEventListener('change', toggleCbz); toggleCbz();
+
+document.querySelectorAll('.tab').forEach(tab => tab.addEventListener('click', () => {
+  currentSite = tab.dataset.site;
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t === tab));
+  $('jmPanel').classList.toggle('hidden', currentSite !== 'jm');
+  $('kmoePanel').classList.toggle('hidden', currentSite !== 'kmoe');
+  $('zlibPanel').classList.toggle('hidden', currentSite !== 'zlib');
+}));
+
+function toggleAccFields() {
+  const mode = $('accMode').value;
+  $('accPass').parentElement.classList.toggle('hidden', mode !== 'password');
+  $('accCookies').parentElement.classList.toggle('hidden', mode !== 'cookies');
+}
+$('accMode').addEventListener('change', toggleAccFields); toggleAccFields();
+function accPayload() {
+  return {
+    site: $('accSite').value, mode: $('accMode').value,
+    label: $('accLabel').value.trim(), username: $('accUser').value.trim(),
+    password: $('accPass').value, cookies: $('accCookies').value.trim(),
+  };
+}
+async function loadAccounts() {
+  try {
+    const list = await (await fetch('/api/accounts')).json();
+    const tbody = $('accountList');
+    if (!list.length) { tbody.innerHTML = '<tr><td colspan="6" class="hint">暂无账号</td></tr>'; return; }
+    tbody.innerHTML = list.map(a => {
+      const cred = [a.has_password ? '密码已存' : '', a.masked_cookies || ''].filter(Boolean).join(' / ') || '—';
+      return `<tr><td><span class="tag">${siteLabel(a.site)}</span></td>
+        <td>${a.label || '—'}</td><td>${a.username || '—'}</td><td>${cred}</td>
+        <td>${a.active ? '<span style="color:var(--ok)">已启用</span>' : '未启用'}</td>
+        <td><button class="small secondary" onclick="activateAccount('${a.id}')">启用</button>
+        <button class="small secondary" onclick="testAccount('${a.id}')">测试</button>
+        <button class="small secondary" onclick="deleteAccount('${a.id}')">删除</button></td></tr>`;
+    }).join('');
+  } catch (e) { $('accStatus').textContent = '读取失败：' + e.message; }
+}
+$('accSave').addEventListener('click', async () => {
+  try {
+    const r = await fetch('/api/accounts', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(accPayload())});
+    const d = await r.json();
+    $('accStatus').textContent = '已保存：' + (d.label || d.username || d.id);
+    $('accPass').value = ''; $('accCookies').value = '';
+    loadAccounts();
+  } catch (e) { $('accStatus').textContent = '保存失败：' + e.message; }
+});
+async function testAccount(id) {
+  $('accStatus').textContent = '正在验证...';
+  try {
+    const d = await (await fetch('/api/accounts/' + id + '/test', {method:'POST'})).json();
+    $('accStatus').textContent = (d.ok ? '✓ ' : '✗ ') + d.message;
+  } catch (e) { $('accStatus').textContent = '验证失败：' + e.message; }
+}
+async function activateAccount(id) {
+  await fetch('/api/accounts/' + id + '/activate', {method:'POST'});
+  loadAccounts();
+}
+async function deleteAccount(id) {
+  if (!confirm('删除这个账号？')) return;
+  await fetch('/api/accounts/' + id, {method:'DELETE'});
+  loadAccounts();
+}
+
+$('loadVolumes').addEventListener('click', async () => {
+  const ref = $('kmoeRef').value.trim();
+  if (!ref) { alert('请先填写链接或书号'); return; }
+  $('volTitle').textContent = '正在获取卷列表...';
+  $('volBox').classList.remove('hidden');
+  try {
+    const r = await fetch('/api/kmoe/detail', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({ref: ref, mirror: $('kmoeMirror').value})});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || '获取失败');
+    kmoeDetail = d;
+    $('volTitle').textContent = d.title + ' · ' + d.volumes.length + ' 卷 · 镜像 ' + d.active_mirror;
+    $('volItems').innerHTML = d.volumes.map((v, i) =>
+      `<label class="vol-item"><input type="checkbox" value="${v.vol_id}" ${i === 0 ? 'checked' : ''}>
+       <span>${v.title}</span><small>${v.pages} 页 · EPUB ${v.size_epub_mb} MB</small></label>`).join('');
+  } catch (e) { $('volTitle').textContent = '获取失败：' + e.message; }
+});
+
+function selectZlibBook(ref) {
+  $('zlibRef').value = ref;
+}
+$('zlibSearch').addEventListener('click', async () => {
+  const query = $('zlibQuery').value.trim();
+  if (!query) { alert('请输入搜索关键词'); return; }
+  const fmt = $('zlibFormat').value;
+  $('zlibResultTitle').textContent = '正在搜索...';
+  $('zlibResults').classList.remove('hidden');
+  try {
+    const r = await fetch('/api/zlib/search', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({query, format:fmt, limit:20})});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || '搜索失败');
+    zlibBooks = d.books || [];
+    $('zlibResultTitle').textContent = `找到 ${d.total || zlibBooks.length} 本 · 格式 ${fmt} · 点击选择`;
+    $('zlibItems').innerHTML = zlibBooks.length ? zlibBooks.map((b, i) =>
+      `<label class="vol-item"><input type="radio" name="zlibPick" value="${esc(b.ref)}" onchange="selectZlibBook(this.value)">
+       <span>${esc(b.title)}${b.author ? ' · ' + esc(b.author) : ''}</span>
+       <small>${esc((b.extension || fmt).toUpperCase())} · ${esc(b.year || '')} ${esc(b.filesize || '')}</small></label>`).join('')
+      : '<div class="hint">没有找到结果，试试更短的关键词或切换格式。</div>';
+    if (zlibBooks.length) {
+      $('zlibRef').value = zlibBooks[0].ref;
+      const first = document.querySelector('#zlibItems input[name="zlibPick"]');
+      if (first) first.checked = true;
+    }
+  } catch (e) { $('zlibResultTitle').textContent = '搜索失败：' + e.message; }
+});
+
+$('zlibDiag').addEventListener('click', async () => {
+  $('zlibDiagBox').classList.remove('hidden');
+  $('zlibDiagTitle').textContent = '正在拉取官方域名并逐个检测（可能需要十几秒）...';
+  $('zlibDiagItems').innerHTML = '';
+  try {
+    const d = await (await fetch('/api/zlib/diagnose')).json();
+    const okG = (d.gateways || []).filter(x => x.status === 'ok');
+    $('zlibDiagTitle').textContent = `发现 ${(d.discovered_domains || []).length} 个官方域名 · 可用网关 ${okG.length}/${(d.gateways || []).length}`;
+    const rows = [];
+    if (okG.length) {
+      rows.push(`<div class="hint">✔ 当前可用网关：<code>${esc(okG[0].host)}</code>。Z-Library 域名会不定期更换，哪天连不上再来点「检测网关」即可。</div>`);
+    } else {
+      rows.push(`<div class="hint">✘ 全部网关不可达。换域名方法：在项目目录的 <code>.env</code> 里写 <code>ZLIB_API_HOSTS=新域名</code>（多个用逗号隔开），再重建容器。可从下面的内置候选里试。</div>`);
+    }
+    for (const g of d.gateways || []) rows.push(`<div class="vol-item">[网关] ${esc(g.host)} — ${g.status === 'ok' ? '可用' : '不可达 (' + esc(g.note || '') + ')'}</div>`);
+    for (const g of d.content_domains || []) rows.push(`<div class="vol-item">[内容] ${esc(g.host)} — ${g.status === 'ok' ? '可用' : '不可达 (' + esc(g.note || '') + ')'}</div>`);
+    if ((d.seed_hosts || []).length) rows.push(`<div class="hint">内置候选域名：${(d.seed_hosts || []).map(h => esc(h)).join('、')}</div>`);
+    $('zlibDiagItems').innerHTML = rows.join('');
+  } catch (e) { $('zlibDiagTitle').textContent = '检测失败：' + e.message; }
+});
+
+async function loadHealth() {
+  try {
+    const d = await (await fetch('/api/health')).json();
+    const parts = [];
+    if (d.rss_mb > 0) parts.push('后端内存 ' + d.rss_mb + ' MB · 空闲 ' + d.idle_timeout_minutes + ' 分钟后休眠');
+    if (d.output_dirs) parts.push('JM/KMoe/ZLib 目录：' + ['jm','kmoe','zlib'].map(k => esc(d.output_dirs[k] || '-')).join(' / '));
+    if (parts.length) $('envInfo').textContent = ' · ' + parts.join(' · ');
+  } catch (e) { console.error(e); }
+}
+loadAccounts(); loadHealth(); loadFiles(); loadJobs();
+
+$('submitBtn').addEventListener('click', async () => {
+  let payload;
+  if (currentSite === 'kmoe') {
+    const ref = $('kmoeRef').value.trim();
+    if (!ref) { alert('请输入 KMoe 链接或书号'); return; }
+    const checked = Array.from(document.querySelectorAll('#volItems input:checked')).map(x => x.value);
+    payload = {site:'kmoe', kmoe_ref:ref, mirror:$('kmoeMirror').value, vol_ids:checked, format:'cbz'};
+  } else if (currentSite === 'zlib') {
+    const ref = $('zlibRef').value.trim();
+    if (!ref) { alert('请输入书籍链接 / ID，或先搜索并选择一本书'); return; }
+    payload = {site:'zlib', zlib_ref:ref, format:$('zlibFormat').value};
+  } else {
+    const ids = $('ids').value.trim();
+    if (!ids) { alert('请输入车号'); return; }
+    payload = {site:'jm', ids, id_type:$('idType').value, format:$('format').value,
+      image_format:$('imageFormat').value, granularity:$('granularity').value};
+  }
+  $('submitBtn').disabled = true; $('logs').textContent = '正在提交任务...';
+  try {
+    const r = await fetch('/api/download', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.detail || '提交失败');
+    currentJobId = data.job_id; setStatus('queued'); renderProgress({percent:0});
+    loadJobs();
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(pollJob, 1000); pollJob();
+  } catch (e) { $('logs').textContent = '提交失败：' + e.message; setStatus('failed', e.message); }
+  finally { $('submitBtn').disabled = false; }
+});
+
+async function pollJob() {
+  if (!currentJobId) return;
+  try {
+    const r = await fetch('/api/jobs/' + currentJobId);
+    if (!r.ok) return;
+    const job = await r.json();
+    setStatus(job.status, job.error); renderProgress(job.progress);
+    const logs = job.logs || [];
+    $('logs').textContent = logs.length ? logs.join('\n') : '等待日志...';
+    $('logs').scrollTop = $('logs').scrollHeight;
+    if (job.status === 'success' || job.status === 'failed') {
+      clearInterval(pollTimer); pollTimer = null; loadFiles(); loadJobs();
+    }
+  } catch (e) { $('logs').textContent = '轮询失败：' + e.message; }
+}
+
+async function loadFiles() {
+  try {
+    const files = await (await fetch('/api/files')).json();
+    const tbody = $('fileList');
+    if (!files.length) { tbody.innerHTML = '<tr><td colspan="4" class="hint">暂无文件</td></tr>'; return; }
+    tbody.innerHTML = files.map(f => {
+      const url = '/api/file?path=' + encodeURIComponent(f.path);
+      const folder = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : '-';
+      return `<tr><td>${esc(f.name)}</td><td class="hint">${esc(folder)}</td><td>${fmtSize(f.size)}</td><td><a href="${url}" download>下载</a></td></tr>`;
+    }).join('');
+  } catch (e) { console.error(e); }
+}
+
+async function loadJobs() {
+  try {
+    const jobs = await (await fetch('/api/jobs')).json();
+    const tbody = $('jobList');
+    const active = jobs.filter(j => j.status === 'queued' || j.status === 'running');
+    if (!active.length) { tbody.innerHTML = '<tr><td colspan="4" class="hint">暂无任务</td></tr>'; return; }
+    tbody.innerHTML = active.reverse().map(j => {
+      const label = (j.site === 'kmoe' || j.site === 'zlib') ? (j.ref || siteLabel(j.site)) : (j.ids || 'JM');
+      const badge = j.status === 'running' ? '下载中' : `排队第 ${j.queue_position || '?'} 位`;
+      const cancel = j.status === 'queued'
+        ? `<button class="small secondary" onclick="cancelQueued('${j.id}')">取消</button>` : '-';
+      return `<tr><td>${j.queue_position || '-'}</td><td>${esc(label)}</td><td>${badge}</td><td>${cancel}</td></tr>`;
+    }).join('');
+  } catch (e) { console.error(e); }
+}
+
+async function cancelQueued(id) {
+  try {
+    const r = await fetch('/api/jobs/' + id, {method:'DELETE'});
+    if (!r.ok) throw new Error((await r.json()).detail || '取消失败');
+    loadJobs();
+  } catch (e) { alert('取消失败：' + e.message); }
+}
+
+$('refreshBtn').addEventListener('click', loadFiles);
+$('refreshJobsBtn').addEventListener('click', loadJobs);
+</script>
+</body>
+</html>

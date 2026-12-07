@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+downloads/
+.env
+.auth.json
+.accounts.json
+*.log
+_tmp_ui.js
