@@ -34,6 +34,24 @@ docker compose up -d --build
 
 访问 `http://服务器IP:18080`。
 
+### 从 Docker Hub 拉取（推荐，不用上传源码）
+
+镜像已发布到 Docker Hub，部署时只需一个 compose 文件，不用把源码传到 NAS：
+
+```bash
+mkdir -p CB-downloader && cd CB-downloader
+curl -O https://raw.githubusercontent.com/nzLU/CB-downloader/main/docker-compose.hub.yml
+docker compose -f docker-compose.hub.yml up -d
+```
+
+国内拉取慢的话，用下面的「镜像加速」方案，或者把 compose 里的 `image` 换成加速地址：
+
+```yaml
+image: docker.xuanyuan.me/nzlu/cb-downloader:latest
+```
+
+也支持多架构（`linux/amd64` / `linux/arm64`），极空间、群晖、飞牛等 NAS 都能拉。
+
 ### 容器参数速查
 
 如果不用 compose、手动创建容器，参数如下：
@@ -108,7 +126,41 @@ HTTPS_PROXY=http://代理地址:端口
 
 ---
 
-## 五、其他配置
+## 五、Docker Hub 国内加速
+
+Docker Hub 在国内直连慢是常态，两个方案任选其一（**只影响拉取镜像，不影响使用**）：
+
+**方案 A：给 Docker 配镜像加速（推荐）**
+
+在极空间 Docker 设置里找到「镜像加速 / registry-mirrors」，填入：
+
+```text
+https://docker.xuanyuan.me
+```
+
+保存后重启 Docker 服务。这是国内仍在维护的合规加速源，支持群晖、极空间、飞牛、威联通等 NAS。免费版可能限速，追求稳定可以用它的专业版专属域名。
+
+其他源现状（2026-12）：
+
+- 网易云 `hub-mirror.c.163.com`：**已停用**，别再配置；
+- 阿里云 `xxx.mirror.aliyuncs.com`：只在本账号 ECS 有效，且已停止同步最新镜像；
+- 腾讯云 `mirror.ccs.tencentyun.com`：只在腾讯云内网有效。
+
+**方案 B：直接用加速域名拉镜像**
+
+不改 Docker 设置，只把 compose 里的 `image` 换成：
+
+```yaml
+image: docker.xuanyuan.me/nzlu/cb-downloader:latest
+```
+
+> 注意：轩辕镜像这类第三方加速源只做缓存，镜像内容由本仓库构建。**如果你对第三方源有顾虑**，最稳妥的还是本地 `build: .` 构建（用 `docker-compose.yml`，配合 GitHub 上下载源码）。
+
+**关于推送**：镜像由 GitHub Actions 在境外服务器构建并推送，你本地和 NAS 都不需要梯子，也不需要 Docker Hub 账号登录。
+
+---
+
+## 六、其他配置
 
 `.env` 里可选：
 
@@ -122,7 +174,7 @@ HTTPS_PROXY=http://代理地址:端口
 
 ---
 
-## 六、项目结构
+## 七、项目结构
 
 ```
 CB-downloader/
@@ -135,7 +187,10 @@ CB-downloader/
 │   ├── static/index.html  # 单页 Web UI
 │   └── __init__.py
 ├── Dockerfile
-├── docker-compose.yml
+├── docker-compose.yml          # 本地构建版
+├── docker-compose.hub.yml      # 从 Docker Hub 拉镜像版
+├── .github/workflows/
+│   └── docker-publish.yml      # 自动构建并推送镜像
 ├── requirements.txt
 ├── LICENSE
 └── README.md
@@ -143,7 +198,7 @@ CB-downloader/
 
 ---
 
-## 七、开源致谢
+## 八、开源致谢
 
 本项目站在以下开源项目的肩膀上，特此感谢（以下项目均为 MIT 许可证）：
 
@@ -157,6 +212,6 @@ CB-downloader/
 
 ---
 
-## 八、免责声明
+## 九、免责声明
 
 本项目仅供个人学习与研究使用，请遵守所在地区的法律法规，仅下载你有权获取的内容。项目不提供任何绕过付费、验证码或风控的功能，也不对第三方站点的可用性、内容或账号安全负责。使用第三方站点服务产生的后果由使用者自行承担。
