@@ -1,0 +1,31 @@
+# 从 Docker Hub 拉取镜像部署（不用上传源码、不用本地 build）
+# 用法：docker compose -f docker-compose.hub.yml up -d
+# 若国内拉取慢，可在 .env 里设 IMAGE=nzLU 之类改用加速域名前缀，
+# 或直接在极空间 Docker 设置里配置 registry-mirrors（见 README）。
+services:
+  cb-downloader:
+    image: ${CB_IMAGE:-nzlu/cb-downloader:latest}
+    container_name: CB-downloader
+    ports:
+      - "18080:8000"
+    volumes:
+      - ./downloads:/app/downloads
+      - ${JM_OUTPUT_DIR:-./downloads/output}:/data/jm
+      - ${KMOE_OUTPUT_DIR:-./downloads/output}:/data/kmoe
+      - ${ZLIB_OUTPUT_DIR:-./downloads/output/zlib}:/data/zlib
+    environment:
+      TZ: Asia/Shanghai
+      HTTP_PROXY: ${HTTP_PROXY:-}
+      HTTPS_PROXY: ${HTTPS_PROXY:-}
+      ZLIB_API_HOSTS: ${ZLIB_API_HOSTS:-}
+      ZLIB_DISCOVERY_HOSTS: ${ZLIB_DISCOVERY_HOSTS:-}
+      ZLIB_DOMAIN: ${ZLIB_DOMAIN:-}
+      IDLE_TIMEOUT_MINUTES: ${IDLE_TIMEOUT_MINUTES:-5}
+      JM_OUTPUT_DIR: /data/jm
+      KMOE_OUTPUT_DIR: /data/kmoe
+      ZLIB_OUTPUT_DIR: /data/zlib
+      JM_USERNAME: ${JM_USERNAME:-}
+      JM_PASSWORD: ${JM_PASSWORD:-}
+      JM_COOKIES: ${JM_COOKIES:-}
+    mem_limit: 1g
+    restart: unless-stopped
