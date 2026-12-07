@@ -1,10 +1,10 @@
 # 从 Docker Hub 拉取镜像部署（不用上传源码、不用本地 build）
 # 用法：docker compose -f docker-compose.hub.yml up -d
-# 若国内拉取慢，可在 .env 里设 IMAGE=nzLU 之类改用加速域名前缀，
+# 若国内拉取慢，可在 .env 里设 CB_IMAGE=docker.xuanyuan.me/3thousandboat/cb-downloader:latest 加速，
 # 或直接在极空间 Docker 设置里配置 registry-mirrors（见 README）。
 services:
   cb-downloader:
-    image: ${CB_IMAGE:-nzlu/cb-downloader:latest}
+    image: ${CB_IMAGE:-3thousandboat/cb-downloader:latest}
     container_name: CB-downloader
     ports:
       - "18080:8000"
