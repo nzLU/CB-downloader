@@ -47,7 +47,7 @@ docker compose -f docker-compose.hub.yml up -d
 国内拉取慢的话，用下面的「镜像加速」方案，或者把 compose 里的 `image` 换成加速地址：
 
 ```yaml
-image: docker.xuanyuan.me/nzlu/cb-downloader:latest
+image: docker.xuanyuan.me/3thousandboat/cb-downloader:latest
 ```
 
 也支持多架构（`linux/amd64` / `linux/arm64`），极空间、群晖、飞牛等 NAS 都能拉。
@@ -151,7 +151,7 @@ https://docker.xuanyuan.me
 不改 Docker 设置，只把 compose 里的 `image` 换成：
 
 ```yaml
-image: docker.xuanyuan.me/nzlu/cb-downloader:latest
+image: docker.xuanyuan.me/3thousandboat/cb-downloader:latest
 ```
 
 > 注意：轩辕镜像这类第三方加速源只做缓存，镜像内容由本仓库构建。**如果你对第三方源有顾虑**，最稳妥的还是本地 `build: .` 构建（用 `docker-compose.yml`，配合 GitHub 上下载源码）。
