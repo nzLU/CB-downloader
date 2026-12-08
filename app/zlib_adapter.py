@@ -5,8 +5,10 @@
 """
 from __future__ import annotations
 
+import errno
 import os
 import re
+import shutil
 import time
 import unicodedata
 from pathlib import Path
@@ -466,6 +468,21 @@ def build_stem(book: dict[str, Any]) -> str:
     return sanitize(' '.join(parts))
 
 
+def move_file(src: Path, dest: Path) -> None:
+    """跨设备安全移动：同文件系统用 rename，跨挂载点回退到复制+删除。
+
+    Docker 里 /app/downloads/work 和 /data/zlib 常是两个独立挂载卷，
+    os.rename 会抛 [Errno 18] Invalid cross-device link。
+    """
+    try:
+        src.replace(dest)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        shutil.copyfile(src, dest)
+        src.unlink()
+
+
 def sniff_extension(path: Path) -> str | None:
     try:
         with path.open('rb') as handle:
@@ -512,7 +529,7 @@ def _download_file(url: str, dest: Path, tokens: dict[str, str] | None,
     if not part.exists() or part.stat().st_size == 0:
         part.unlink(missing_ok=True)
         raise ZlibError('下载结果为空')
-    part.replace(dest)
+    move_file(part, dest)
     return dest.stat().st_size
 
 
@@ -539,7 +556,7 @@ def run_job_sync(ref: str, fmt: str, out_dir: Path, work_dir: Path, job_id: str,
     real_ext = sniff_extension(temp)
     if real_ext and real_ext != ext:
         renamed = temp.with_suffix(f'.{real_ext}')
-        temp.replace(renamed)
+        move_file(temp, renamed)
         temp = renamed
         ext = real_ext
 
@@ -549,7 +566,7 @@ def run_job_sync(ref: str, fmt: str, out_dir: Path, work_dir: Path, job_id: str,
     while dest.exists():
         dest = out_dir / f'{stem} ({index}).{ext}'
         index += 1
-    temp.replace(dest)
+    move_file(temp, dest)
     on_progress('done', size, size, f"完成：{book['title']}")
     return {
         'ref': book['ref'], 'title': book['title'], 'format': ext,
