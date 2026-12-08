@@ -81,6 +81,17 @@ details.card > summary { cursor: pointer; font-weight: 600; font-size: 15px; }
 .vol-item span { flex: 1; }
 .vol-item small { color: var(--muted); }
 .tag { display: inline-block; padding: 0 7px; border-radius: 5px; background: var(--bg); border: 1px solid var(--border); font-size: 11px; color: var(--muted); }
+.quota-bar {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 9px 12px; margin-bottom: 12px; border-radius: 8px;
+  background: var(--bg); border: 1px solid var(--border); font-size: 13px;
+}
+.quota-bar .quota-label { color: var(--muted); font-size: 12px; }
+.quota-bar .quota-value { font-weight: 600; }
+.quota-bar .quota-value.ok { color: var(--ok); }
+.quota-bar .quota-value.warn { color: var(--warn); }
+.quota-bar .quota-value.err { color: var(--err); }
+.quota-bar button { margin: 0 0 0 auto; }
 </style>
 </head>
 <body>
@@ -131,6 +142,11 @@ details.card > summary { cursor: pointer; font-weight: 600; font-size: 15px; }
     </div>
 
     <div id="kmoePanel" class="hidden">
+      <div class="quota-bar" id="kmoeQuota">
+        <span class="quota-label">KMoe 额度</span>
+        <span class="quota-value" id="kmoeQuotaText">加载中…</span>
+        <button class="small secondary" onclick="loadQuota('kmoe')">刷新额度</button>
+      </div>
       <label for="kmoeRef">漫画链接或书号（例如 <code>https://koz.moe/c/18488.htm</code> 或 <code>18488</code>）</label>
       <input id="kmoeRef" placeholder="粘贴详情页链接，或直接填书号">
       <div class="row">
@@ -142,6 +158,11 @@ details.card > summary { cursor: pointer; font-weight: 600; font-size: 15px; }
     </div>
 
     <div id="zlibPanel" class="hidden">
+      <div class="quota-bar" id="zlibQuota">
+        <span class="quota-label">Z-Library 额度</span>
+        <span class="quota-value" id="zlibQuotaText">加载中…</span>
+        <button class="small secondary" onclick="loadQuota('zlib')">刷新额度</button>
+      </div>
       <div class="row">
         <div><label for="zlibQuery">简单搜索（书名 / 作者 / ISBN）</label><input id="zlibQuery" placeholder="例如：Deep Work"></div>
         <div><label for="zlibFormat">限定格式</label><select id="zlibFormat"><option value="epub">EPUB</option><option value="pdf">PDF</option><option value="mobi">MOBI</option><option value="azw3">AZW3</option><option value="fb2">FB2</option><option value="txt">TXT</option></select></div>
@@ -185,7 +206,7 @@ details.card > summary { cursor: pointer; font-weight: 600; font-size: 15px; }
 
 <script>
 const $ = (id) => document.getElementById(id);
-let pollTimer = null, currentJobId = null, currentSite = 'jm', kmoeDetail = null, zlibBooks = [];
+let pollTimer = null, currentJobId = null, currentSite = 'jm', kmoeDetail = null, zlibBooks = [], listAccountsCache = [];
 
 function siteLabel(site) {
   return {jm:'JM', kmoe:'KMoe', zlib:'Z-Library'}[site] || site || 'JM';
@@ -229,6 +250,7 @@ document.querySelectorAll('.tab').forEach(tab => tab.addEventListener('click', (
   $('jmPanel').classList.toggle('hidden', currentSite !== 'jm');
   $('kmoePanel').classList.toggle('hidden', currentSite !== 'kmoe');
   $('zlibPanel').classList.toggle('hidden', currentSite !== 'zlib');
+  if (currentSite === 'kmoe' || currentSite === 'zlib') loadQuota(currentSite);
 }));
 
 function toggleAccFields() {
@@ -247,6 +269,7 @@ function accPayload() {
 async function loadAccounts() {
   try {
     const list = await (await fetch('/api/accounts')).json();
+    listAccountsCache = list;
     const tbody = $('accountList');
     if (!list.length) { tbody.innerHTML = '<tr><td colspan="6" class="hint">暂无账号</td></tr>'; return; }
     tbody.innerHTML = list.map(a => {
@@ -269,11 +292,49 @@ $('accSave').addEventListener('click', async () => {
     loadAccounts();
   } catch (e) { $('accStatus').textContent = '保存失败：' + e.message; }
 });
+function quotaText(site, d) {
+  if (!d.ok) return { text: d.message || '暂无额度信息', cls: 'err' };
+  let text = d.text || '';
+  if (site === 'zlib' && d.limit) {
+    const pct = d.remaining / d.limit;
+    return { text, cls: pct <= 0 ? 'err' : (pct <= 0.3 ? 'warn' : 'ok') };
+  }
+  if (site === 'kmoe' && d.remaining != null) {
+    return { text, cls: d.remaining <= 0 ? 'err' : (d.remaining <= 512 ? 'warn' : 'ok') };
+  }
+  return { text, cls: 'ok' };
+}
+
+async function loadQuota(site) {
+  const textId = site === 'kmoe' ? 'kmoeQuotaText' : 'zlibQuotaText';
+  const el = $(textId);
+  if (!el) return;
+  el.textContent = '查询中…'; el.className = 'quota-value';
+  try {
+    const d = await (await fetch('/api/quota/' + site)).json();
+    const r = quotaText(site, d);
+    el.textContent = r.text; el.className = 'quota-value ' + r.cls;
+  } catch (e) { el.textContent = '额度查询失败：' + e.message; el.className = 'quota-value err'; }
+}
+
 async function testAccount(id) {
   $('accStatus').textContent = '正在验证...';
   try {
     const d = await (await fetch('/api/accounts/' + id + '/test', {method:'POST'})).json();
-    $('accStatus').textContent = (d.ok ? '✓ ' : '✗ ') + d.message;
+    let msg = (d.ok ? '✓ ' : '✗ ') + d.message;
+    // 测试登录时顺带展示额度明细（后端 user 字段此前被前端丢弃）
+    const u = d.user || {};
+    if (d.ok && (u.downloads_limit != null || u.quota_remaining != null)) {
+      if (u.downloads_limit != null) {
+        const left = Math.max(0, Number(u.downloads_limit) - Number(u.downloads_today || 0));
+        msg += ` · 今日 ${u.downloads_today || 0}/${u.downloads_limit} 本，剩余 ${left} 本`;
+      } else {
+        msg += ` · 剩余额度 ${Number(u.quota_remaining).toFixed(0)} MB`;
+      }
+    }
+    $('accStatus').textContent = msg;
+    const site = listAccountsCache.find(a => a.id === id)?.site;
+    if (site === 'kmoe' || site === 'zlib') loadQuota(site);
   } catch (e) { $('accStatus').textContent = '验证失败：' + e.message; }
 }
 async function activateAccount(id) {
@@ -409,6 +470,9 @@ async function pollJob() {
       clearInterval(pollTimer); pollTimer = null;
       setTimeout(loadFiles, 800);  // 等历史记录落盘后再刷新
       loadJobs();
+      // 下载会消耗额度，任务结束后刷新对应站点的额度条
+      const site = job.site || currentSite;
+      if (site === 'kmoe' || site === 'zlib') setTimeout(() => loadQuota(site), 800);
     }
   } catch (e) { $('logs').textContent = '轮询失败：' + e.message; }
 }

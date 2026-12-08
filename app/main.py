@@ -802,6 +802,58 @@ async def test_account(account_id: str) -> dict[str, Any]:
         return {'ok': False, 'message': f'验证失败：{exc}'}
 
 
+def _to_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+@app.get('/api/quota/{site}')
+async def get_quota(site: str) -> dict[str, Any]:
+    """查询当前启用账号的实时下载额度（只读 profile / my 页面，不消耗额度）。"""
+    if site not in ('zlib', 'kmoe'):
+        raise HTTPException(status_code=400, detail='该站点不支持额度查询')
+    acc = accounts.get_active(site, secrets=True)
+    if not acc:
+        return {'ok': False, 'site': site, 'message': f'尚未启用 {site} 账号，请先在账号管理里添加并启用'}
+    try:
+        if site == 'zlib':
+            from . import zlib_adapter as za
+            tokens = zlib_tokens(acc)
+            payload = await asyncio.to_thread(za.profile, tokens)
+            user = payload.get('user') or {}
+            today = _to_int(user.get('downloads_today'))
+            limit = _to_int(user.get('downloads_limit'))
+            remaining = max(0, limit - today) if limit else None
+            text = (f'今日已下载 {today}/{limit} 本，剩余 {remaining} 本'
+                    if limit else '已登录，但站点未返回额度信息')
+            return {
+                'ok': True, 'site': site, 'text': text,
+                'used': today, 'limit': limit, 'remaining': remaining,
+                'unit': '本',
+            }
+
+        from . import kmoe_adapter as ka
+        cookies = parse_cookies(acc.get('cookies', ''))
+        status = await ka.check_session(cookies)
+        if status is None:
+            return {'ok': False, 'site': site, 'message': 'Cookie 已失效，请重新登录 KMoe'}
+        free = float(status.get('quota_free_month') or 0)
+        remaining = float(status.get('quota_remaining') or 0)
+        extra = float(status.get('quota_extra') or 0)
+        text = f'本月额度 {free:g} MB，剩余 {remaining:g} MB'
+        if extra:
+            text += f'（额外额度 {extra:g} MB）'
+        return {
+            'ok': True, 'site': site, 'text': text,
+            'free_month': free, 'remaining': remaining, 'extra': extra,
+            'unit': 'MB',
+        }
+    except Exception as exc:
+        return {'ok': False, 'site': site, 'message': f'额度查询失败：{exc}'}
+
+
 # 旧接口兼容：映射到当前启用的 JM 账号
 @app.get('/api/auth')
 def get_auth() -> dict[str, Any]:
