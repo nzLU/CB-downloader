@@ -546,7 +546,9 @@ def run_job_sync(ref: str, fmt: str, out_dir: Path, work_dir: Path, job_id: str,
 
     work_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
-    temp = work_dir / f'{job_id}_zlib.{ext}'
+    # work 临时文件也带书名：书名开头方便在 work 目录直接辨认，job_id 后缀保证并发唯一
+    temp_stem = sanitize(book.get('title') or 'untitled')[:60].rstrip(' .') or 'book'
+    temp = work_dir / f'{temp_stem}_{job_id}.{ext}'
     temp.unlink(missing_ok=True)
 
     def bytes_progress(done: int, total: int, text: str) -> None:
@@ -560,7 +562,9 @@ def run_job_sync(ref: str, fmt: str, out_dir: Path, work_dir: Path, job_id: str,
         temp = renamed
         ext = real_ext
 
-    stem = sanitize(link['filename'].rsplit('.', 1)[0]) if link.get('filename') else build_stem(book)
+    # 最终文件名始终用「书名 (作者) [年份]」；Z-Library 返回的 description/name
+    # 经常是纯数字 ID（如 123456789.epub），不适合作为文件名。
+    stem = build_stem(book)
     dest = out_dir / f'{stem}.{ext}'
     index = 2
     while dest.exists():
