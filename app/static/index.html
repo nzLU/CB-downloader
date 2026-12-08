@@ -176,9 +176,10 @@ details.card > summary { cursor: pointer; font-weight: 600; font-size: 15px; }
   </div>
 
   <div class="card">
-    <h2>已生成文件 <button id="refreshBtn" class="small secondary" style="float:right">刷新</button></h2>
-    <table><thead><tr><th>文件名</th><th>位置</th><th>大小</th><th>操作</th></tr></thead>
-      <tbody id="fileList"><tr><td colspan="4" class="hint">暂无文件</td></tr></tbody></table>
+    <h2>下载记录 <button id="clearHistoryBtn" class="small secondary" style="float:right;margin-left:8px">清空记录</button><button id="refreshBtn" class="small secondary" style="float:right">刷新</button></h2>
+    <div class="hint">每条记录对应一次下载任务（一部漫画 20 卷也只算一条），记录会自动保存在容器里，容器重建也不会丢。</div>
+    <table><thead><tr><th>时间</th><th>站点</th><th>任务</th><th>文件</th><th>大小</th><th>路径</th><th>操作</th></tr></thead>
+      <tbody id="historyList"><tr><td colspan="7" class="hint">暂无记录</td></tr></tbody></table>
   </div>
 </div>
 
@@ -405,23 +406,69 @@ async function pollJob() {
     $('logs').textContent = logs.length ? logs.join('\n') : '等待日志...';
     $('logs').scrollTop = $('logs').scrollHeight;
     if (job.status === 'success' || job.status === 'failed') {
-      clearInterval(pollTimer); pollTimer = null; loadFiles(); loadJobs();
+      clearInterval(pollTimer); pollTimer = null;
+      setTimeout(loadFiles, 800);  // 等历史记录落盘后再刷新
+      loadJobs();
     }
   } catch (e) { $('logs').textContent = '轮询失败：' + e.message; }
 }
 
+function fmtTime(ts) {
+  if (!ts) return '-';
+  const d = new Date(ts * 1000);
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
 async function loadFiles() {
   try {
-    const files = await (await fetch('/api/files')).json();
-    const tbody = $('fileList');
-    if (!files.length) { tbody.innerHTML = '<tr><td colspan="4" class="hint">暂无文件</td></tr>'; return; }
-    tbody.innerHTML = files.map(f => {
-      const url = '/api/file?path=' + encodeURIComponent(f.path);
-      const folder = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : '-';
-      return `<tr><td>${esc(f.name)}</td><td class="hint">${esc(folder)}</td><td>${fmtSize(f.size)}</td><td><a href="${url}" download>下载</a></td></tr>`;
+    const records = await (await fetch('/api/history')).json();
+    const tbody = $('historyList');
+    if (!records.length) { tbody.innerHTML = '<tr><td colspan="7" class="hint">暂无记录</td></tr>'; return; }
+    tbody.innerHTML = records.map(r => {
+      const files = r.files || [];
+      // 路径：多个文件时显示公共目录 + 文件名列表（折叠）
+      const dirs = files.map(f => {
+        const p = f.path || '';
+        return p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '';
+      }).filter(Boolean);
+      const dir = dirs.length ? dirs[0] : '-';
+      const fileList = files.map(f => esc(f.name)).join('、');
+      const detail = files.length > 1
+        ? `<details><summary>${esc(dir)}（${files.length} 个）</summary><div class="hint">${fileList}</div></details>`
+        : (files.length === 1 ? esc(files[0].path || files[0].name) : '-');
+      const status = r.status === 'success'
+        ? '<span class="tag">完成</span>'
+        : '<span class="tag" style="color:var(--err)">失败</span>';
+      const title = status + ' ' + esc(r.title || '-') + (r.error ? `<div class="hint" style="color:var(--err)">${esc(r.error)}</div>` : '');
+      return `<tr>
+        <td class="hint">${fmtTime(r.created)}</td>
+        <td><span class="tag">${siteLabel(r.site)}</span></td>
+        <td>${title}</td>
+        <td>${r.file_count || 0}</td>
+        <td>${fmtSize(r.total_size || 0)}</td>
+        <td class="hint" style="max-width:260px;word-break:break-all">${detail}</td>
+        <td><button class="small secondary" onclick="deleteHistory('${r.id}')">删除</button></td>
+      </tr>`;
     }).join('');
   } catch (e) { console.error(e); }
 }
+
+async function deleteHistory(id) {
+  if (!confirm('删除这条下载记录？（只删记录，不删已下载的文件）')) return;
+  try {
+    await fetch('/api/history/' + id, {method:'DELETE'});
+    loadFiles();
+  } catch (e) { alert('删除失败：' + e.message); }
+}
+
+$('clearHistoryBtn').addEventListener('click', async () => {
+  if (!confirm('清空所有下载记录？（只删记录，不删已下载的文件）')) return;
+  try {
+    await fetch('/api/history', {method:'DELETE'});
+    loadFiles();
+  } catch (e) { alert('清空失败：' + e.message); }
+});
 
 async function loadJobs() {
   try {
