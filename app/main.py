@@ -19,7 +19,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import accounts
+from . import accounts, history
 from .accounts import parse_cookies
 
 DOWNLOAD_ROOT = Path(os.getenv('JM_DOWNLOAD_DIR', '/app/downloads')).resolve()
@@ -540,12 +540,78 @@ def run_zlib_job(job_id: str, req: dict[str, Any]) -> None:
     job_log(f'输出目录：{out_dir}')
 
 
+def _snapshot_files() -> dict[str, float]:
+    """输出目录里所有成品文件的 mtime 快照，用于任务结束后算出本次新增。"""
+    snapshot: dict[str, float] = {}
+    for base in (*OUTPUT_DIRS.values(), IMAGES_DIR):
+        if not base.exists():
+            continue
+        for path in base.rglob('*'):
+            if not path.is_file() or is_protected_path(path, base):
+                continue
+            try:
+                snapshot[str(path.resolve())] = path.stat().st_mtime
+            except OSError:
+                continue
+    return snapshot
+
+
+def _record_job(job: dict[str, Any], req: dict[str, Any],
+                before: dict[str, float]) -> None:
+    """把一次任务新增的文件聚合成一条历史记录（20 卷也只记一条）。"""
+    after = _snapshot_files()
+    try:
+        site = req.get('site', 'jm')
+        new_paths = [
+            path for path, mtime in after.items()
+            if path not in before or before[path] != mtime
+        ]
+        files: list[dict[str, Any]] = []
+        for path in new_paths:
+            file_path = Path(path)
+            try:
+                stat = file_path.stat()
+            except OSError:
+                continue
+            files.append({
+                'key': file_key(file_path),
+                'path': file_path.as_posix(),
+                'name': file_path.name,
+                'size': stat.st_size,
+                'mtime': stat.st_mtime,
+            })
+        files.sort(key=lambda item: item['path'])
+        if site == 'jm':
+            title = req.get('ids', '') or 'JM 任务'
+        elif site == 'kmoe':
+            title = req.get('kmoe_ref', '') or 'KMoe 任务'
+        else:
+            title = req.get('zlib_ref', '') or 'Z-Library 任务'
+        record = {
+            'id': job['id'],
+            'site': site,
+            'title': title,
+            'status': job['status'],
+            'error': job.get('error'),
+            'created': job.get('created'),
+            'started': job.get('started'),
+            'finished': job.get('finished'),
+            'file_count': len(files),
+            'total_size': sum(item['size'] for item in files),
+            'files': files,
+        }
+        history.add(record)
+    except Exception as exc:
+        job_log(f'记录下载历史失败（不影响下载）：{exc}')
+
+
 def run_job(job_id: str, req: dict[str, Any]) -> None:
     with jobs_lock:
         job = jobs.get(job_id)
     if job is None:
         return  # 已在队列中被取消
     token = current_job.set(job_id)
+    before = _snapshot_files()
     try:
         job['status'] = 'running'
         job['started'] = time.time()
@@ -568,6 +634,7 @@ def run_job(job_id: str, req: dict[str, Any]) -> None:
         with jobs_lock:
             job['progress'] = dict(job.get('progress') or {})
             job['progress']['percent'] = 100 if job['status'] == 'success' else job['progress'].get('percent', 0)
+        _record_job(job, req, before)
         current_job.reset(token)
         trim_memory()
 
@@ -873,6 +940,24 @@ def get_job(job_id: str) -> dict[str, Any]:
         if job is None:
             raise HTTPException(status_code=404, detail='任务不存在')
         return dict(job)
+
+
+# 下载历史：按任务聚合，持久化在 downloads/.history.json
+@app.get('/api/history')
+def list_history() -> list[dict[str, Any]]:
+    return history.list_records()
+
+
+@app.delete('/api/history')
+def clear_history() -> dict[str, Any]:
+    return {'ok': True, 'deleted': history.clear()}
+
+
+@app.delete('/api/history/{record_id}')
+def delete_history(record_id: str) -> dict[str, Any]:
+    if not history.delete(record_id):
+        raise HTTPException(status_code=404, detail='记录不存在')
+    return {'ok': True}
 
 
 @app.get('/api/files')
