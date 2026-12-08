@@ -170,7 +170,7 @@ image: docker.xuanyuan.me/3thousandboat/cb-downloader:latest
 | `HTTP_PROXY` / `HTTPS_PROXY` | 空 | 容器出口代理 |
 | `ZLIB_API_HOSTS` | 空 | 手动指定 Z-Library 网关，逗号分隔 |
 
-网页「文件列表」可以按站点查看已下载文件并直接下载到本地。
+网页「下载记录」按任务显示历史：一次任务算一条（比如下载一部漫画的 20 卷只显示一条，点开可看全部 20 个文件的路径），含时间、站点、文件数、大小和保存路径。记录自动存在 `downloads/.history.json`，容器重建也不丢；每条可单独删除，也可一键清空（只删记录，不动已下载的文件）。
 
 ---
 
@@ -179,9 +179,10 @@ image: docker.xuanyuan.me/3thousandboat/cb-downloader:latest
 ```
 CB-downloader/
 ├── app/
-│   ├── main.py            # FastAPI 后端、任务队列、进度、文件接口
+│   ├── main.py            # FastAPI 后端、任务队列、进度、记录接口
 │   ├── supervisor.py      # 轻量守护进程：空闲休眠 / 访问唤醒
 │   ├── accounts.py        # 多站点账号库（脱敏展示）
+│   ├── history.py         # 下载历史（按任务聚合，持久化）
 │   ├── kmoe_adapter.py    # KMoe：登录 / 卷列表 / EPUB → CBZ
 │   ├── zlib_adapter.py    # Z-Library：搜索 / 下载 / 域名发现与自检
 │   ├── static/index.html  # 单页 Web UI
