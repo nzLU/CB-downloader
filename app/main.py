@@ -793,11 +793,11 @@ async def test_account(account_id: str) -> dict[str, Any]:
             user = result.get('user') or {}
             return {'ok': True, 'message': f'KMoe 登录成功：{user.get("uin") or acc["username"]}',
                     'user': user}
-        cookies = parse_cookies(acc.get('cookies', ''))
+        cookies = await kmoe_valid_cookies(acc)
         status = await ka.check_session(cookies)
         if status is None:
-            return {'ok': False, 'message': 'Cookie 已失效，请重新登录获取'}
-        return {'ok': True, 'message': 'Cookie 有效', 'user': status}
+            return {'ok': False, 'message': '无法验证 KMoe 账号，请稍后重试'}
+        return {'ok': True, 'message': '账号有效（Cookie 或密码登录均可用）', 'user': status}
     except Exception as exc:
         return {'ok': False, 'message': f'验证失败：{exc}'}
 
@@ -807,6 +807,28 @@ def _to_int(value: Any, default: int = 0) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+async def kmoe_valid_cookies(acc: dict[str, Any]) -> dict[str, str]:
+    """返回可用的 KMoe Cookie：已存的先验证，失效则用保存的密码自动重登并回写。"""
+    from . import kmoe_adapter as ka
+
+    cookies = parse_cookies(acc.get('cookies', ''))
+    if cookies and await ka.check_session(cookies) is not None:
+        return cookies
+    # Cookie 失效（或为空），有密码就重新登录
+    if acc.get('username') and acc.get('password'):
+        result = await ka.login(acc['username'], acc['password'])
+        cookies = result['cookies']
+        accounts.save_account({
+            'id': acc['id'], 'site': 'kmoe', 'mode': 'cookies',
+            'label': acc.get('label') or acc['username'],
+            'username': acc['username'], 'password': acc['password'],
+            'cookies': cookies,
+        })
+        accounts.touch(acc['id'])
+        return cookies
+    raise ValueError('KMoe Cookie 已失效且未保存密码，请在账号管理里重新添加账号（邮箱+密码）')
 
 
 @app.get('/api/quota/{site}')
@@ -835,10 +857,10 @@ async def get_quota(site: str) -> dict[str, Any]:
             }
 
         from . import kmoe_adapter as ka
-        cookies = parse_cookies(acc.get('cookies', ''))
+        cookies = await kmoe_valid_cookies(acc)
         status = await ka.check_session(cookies)
         if status is None:
-            return {'ok': False, 'site': site, 'message': 'Cookie 已失效，请重新登录 KMoe'}
+            return {'ok': False, 'site': site, 'message': '无法获取 KMoe 额度，请稍后重试'}
         free = float(status.get('quota_free_month') or 0)
         remaining = float(status.get('quota_remaining') or 0)
         extra = float(status.get('quota_extra') or 0)
