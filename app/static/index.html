@@ -80,6 +80,12 @@ details.card > summary { cursor: pointer; font-weight: 600; font-size: 15px; }
 .vol-item input { width: auto; }
 .vol-item span { flex: 1; }
 .vol-item small { color: var(--muted); }
+.vol-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.vol-tools button { margin: 0; }
+.vol-cost { margin-left: auto; font-size: 13px; font-weight: 600; }
+.vol-cost.ok { color: var(--ok); }
+.vol-cost.warn { color: var(--warn); }
+.vol-cost.err { color: var(--err); }
 .tag { display: inline-block; padding: 0 7px; border-radius: 5px; background: var(--bg); border: 1px solid var(--border); font-size: 11px; color: var(--muted); }
 .quota-bar {
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
@@ -153,7 +159,16 @@ details.card > summary { cursor: pointer; font-weight: 600; font-size: 15px; }
         <div><label for="kmoeMirror">指定镜像（留空自动故障转移）</label><select id="kmoeMirror"><option value="">自动</option><option value="kxx.moe">kxx.moe</option><option value="kzz.moe">kzz.moe</option><option value="koz.moe">koz.moe</option></select></div>
         <div><label>&nbsp;</label><button id="loadVolumes" class="small secondary">获取卷列表</button></div>
       </div>
-      <div id="volBox" class="vol-list hidden"><div class="hint" id="volTitle"></div><div id="volItems"></div></div>
+      <div id="volBox" class="vol-list hidden">
+        <div class="vol-tools">
+          <button class="small secondary" onclick="toggleAllVolumes(true)">全选</button>
+          <button class="small secondary" onclick="toggleAllVolumes(false)">全不选</button>
+          <button class="small secondary" onclick="invertVolumes()">反选</button>
+          <span class="vol-cost" id="volCost">已选 0 卷</span>
+        </div>
+        <div class="hint" id="volTitle"></div>
+        <div id="volItems"></div>
+      </div>
       <div class="hint">KMoe 下载的是 EPUB，会自动按阅读顺序解包图片并输出标准 CBZ。账号有下载额度，每月 29 日 0 点（北京时间）刷新，请按需勾选卷。</div>
     </div>
 
@@ -206,7 +221,7 @@ details.card > summary { cursor: pointer; font-weight: 600; font-size: 15px; }
 
 <script>
 const $ = (id) => document.getElementById(id);
-let pollTimer = null, currentJobId = null, currentSite = 'jm', kmoeDetail = null, zlibBooks = [], listAccountsCache = [];
+let pollTimer = null, currentJobId = null, currentSite = 'jm', kmoeDetail = null, zlibBooks = [], listAccountsCache = [], kmoeQuota = null;
 
 function siteLabel(site) {
   return {jm:'JM', kmoe:'KMoe', zlib:'Z-Library'}[site] || site || 'JM';
@@ -312,8 +327,10 @@ async function loadQuota(site) {
   el.textContent = '查询中…'; el.className = 'quota-value';
   try {
     const d = await (await fetch('/api/quota/' + site)).json();
+    if (site === 'kmoe') kmoeQuota = d.ok ? d : null;
     const r = quotaText(site, d);
     el.textContent = r.text; el.className = 'quota-value ' + r.cls;
+    if (site === 'kmoe') updateVolCost();  // 额度变化后重算勾选消耗
   } catch (e) { el.textContent = '额度查询失败：' + e.message; el.className = 'quota-value err'; }
 }
 
@@ -347,6 +364,46 @@ async function deleteAccount(id) {
   loadAccounts();
 }
 
+function volCheckboxes() {
+  return Array.from(document.querySelectorAll('#volItems input[type=checkbox]'));
+}
+function toggleAllVolumes(checked) {
+  volCheckboxes().forEach(c => { c.checked = checked; });
+  updateVolCost();
+}
+function invertVolumes() {
+  volCheckboxes().forEach(c => { c.checked = !c.checked; });
+  updateVolCost();
+}
+function updateVolCost() {
+  const el = $('volCost');
+  if (!el) return;
+  const boxes = volCheckboxes();
+  const picked = boxes.filter(c => c.checked);
+  const mb = picked.reduce((sum, c) => sum + (Number(c.dataset.mb) || 0), 0);
+  let text = `已选 ${picked.length}/${boxes.length} 卷 · 预计 ${mb.toFixed(1)} MB`;
+  let cls = '';
+  if (kmoeQuota && kmoeQuota.ok && kmoeQuota.remaining != null) {
+    const remain = Number(kmoeQuota.remaining);
+    const free = Number(kmoeQuota.free_month || 0);
+    const extra = Number(kmoeQuota.extra || 0);
+    text += ` · 剩余额度 ${remain.toFixed(1)} MB`;
+    if (mb > remain) {
+      text += ` ⚠ 超出 ${(mb - remain).toFixed(1)} MB`;
+      cls = 'err';
+    } else if (remain && mb > remain * 0.8) {
+      text += ' · 额度较紧';
+      cls = 'warn';
+    } else {
+      cls = 'ok';
+    }
+    // 有额外额度时提示实际扣减顺序（先免费额度，再额外额度）
+    if (extra > 0 && mb > free) text += `（免费 ${free.toFixed(0)} + 额外 ${extra.toFixed(0)}）`;
+  }
+  el.textContent = text;
+  el.className = 'vol-cost ' + cls;
+}
+
 $('loadVolumes').addEventListener('click', async () => {
   const ref = $('kmoeRef').value.trim();
   if (!ref) { alert('请先填写链接或书号'); return; }
@@ -360,8 +417,9 @@ $('loadVolumes').addEventListener('click', async () => {
     kmoeDetail = d;
     $('volTitle').textContent = d.title + ' · ' + d.volumes.length + ' 卷 · 镜像 ' + d.active_mirror;
     $('volItems').innerHTML = d.volumes.map((v, i) =>
-      `<label class="vol-item"><input type="checkbox" value="${v.vol_id}" ${i === 0 ? 'checked' : ''}>
+      `<label class="vol-item"><input type="checkbox" value="${v.vol_id}" data-mb="${v.size_epub_mb || 0}" ${i === 0 ? 'checked' : ''} onchange="updateVolCost()">
        <span>${v.title}</span><small>${v.pages} 页 · EPUB ${v.size_epub_mb} MB</small></label>`).join('');
+    updateVolCost();
   } catch (e) { $('volTitle').textContent = '获取失败：' + e.message; }
 });
 
@@ -431,7 +489,22 @@ $('submitBtn').addEventListener('click', async () => {
   if (currentSite === 'kmoe') {
     const ref = $('kmoeRef').value.trim();
     if (!ref) { alert('请输入 KMoe 链接或书号'); return; }
-    const checked = Array.from(document.querySelectorAll('#volItems input:checked')).map(x => x.value);
+    const checkedBoxes = Array.from(document.querySelectorAll('#volItems input:checked'));
+    const checked = checkedBoxes.map(x => x.value);
+    if (!checked.length) { alert('请至少勾选一卷'); return; }
+    // 超额时二次确认（额度为估算，站点实际扣减可能有出入）
+    if (kmoeQuota && kmoeQuota.ok && kmoeQuota.remaining != null) {
+      const need = checkedBoxes.reduce((s, c) => s + (Number(c.dataset.mb) || 0), 0);
+      const remain = Number(kmoeQuota.remaining);
+      if (need > remain) {
+        const extra = Number(kmoeQuota.extra || 0);
+        if (extra <= 0 || need > remain + extra) {
+          if (!confirm(`预计消耗 ${need.toFixed(1)} MB，超出剩余额度 ${remain.toFixed(1)} MB。\n额度不足可能导致下载失败，仍要继续吗？`)) return;
+        } else {
+          if (!confirm(`预计消耗 ${need.toFixed(1)} MB，将动用额外额度。仍要继续吗？`)) return;
+        }
+      }
+    }
     payload = {site:'kmoe', kmoe_ref:ref, mirror:$('kmoeMirror').value, vol_ids:checked, format:'cbz'};
   } else if (currentSite === 'zlib') {
     const ref = $('zlibRef').value.trim();
