@@ -457,10 +457,11 @@ def run_job_sync(cookies: dict[str, str], detail: dict[str, Any], vol_ids: list[
                 await download_epub(client, detail, vol_id, epub, progress)
                 on_progress('convert', index, len(vol_ids), f'正在转换为 CBZ：{title}')
 
-                safe_vol = re.sub(r'[\\/:*?"<>|]+', '_', title).strip()
-                # out_dir 已经是单部作品目录，文件名只用卷名，不再重复作品名
-                cbz = out_dir / f'{safe_vol}.cbz'
-                info = comicinfo_xml(series, title, writer, vol_number.get(vol_id, index))
+                # 文件名规则：作品名-Number.cbz（Number 为真实卷序号）
+                safe_series = re.sub(r'[\\/:*?"<>|]+', '_', series).strip() or 'KMoe'
+                number = vol_number.get(vol_id, index)
+                cbz = out_dir / f'{safe_series}-{number}.cbz'
+                info = comicinfo_xml(series, title, writer, number)
                 pages = epub_to_cbz(epub, cbz, info)
                 epub.unlink(missing_ok=True)
                 results.append({

@@ -7,7 +7,9 @@ import json
 import logging
 import os
 import re
+import shutil
 import threading
+import zipfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -443,10 +445,30 @@ def _jm_comicinfo(series: str, title: str, writer: str, number: int) -> bytes:
     return xml.encode('utf-8')
 
 
-def _patch_jm_comicinfo(meta_map: dict[str, tuple[str, str, str, int]],
-                        before: dict[str, float]) -> None:
-    """下载完成后，给本次新增的 JM cbz 补写 ComicInfo.xml。"""
-    import zipfile
+def _safe_name(value: str) -> str:
+    """清洗文件名/目录名中的路径非法字符。"""
+    return re.sub(r'[\\/:*?"<>|]+', '_', str(value)).strip() or 'unnamed'
+
+
+def _jm_meta(meta: tuple[str, str, str, int]) -> tuple[str, str, str, str, int]:
+    """把 JM 详情整理成 (文件夹名, 作品名, 标题, 作者, 序号)。
+
+    文件夹名格式：[JM号] 作品名-作者；整本与分话都按作品聚合。
+    """
+    series, title, writer, number = meta[:4]
+    jm_id = str(meta[4]) if len(meta) > 4 else ''
+    folder = f'[JM{jm_id}] {series}-{writer}' if jm_id else f'{series}-{writer}'
+    return folder, series, title, writer, number
+
+
+def _patch_jm_comicinfo(meta_map: dict[str, tuple], before: dict[str, float],
+                        out_root: Path | None = None) -> None:
+    """下载完成后处理新增的 JM cbz：
+
+    1) 只追加 ComicInfo.xml（不重压图片）；
+    2) 按新命名规则重命名并移入作品目录：[JM号] 作品名-作者 / 作品名-序号.cbz。
+    """
+    out_root = out_root or output_dir_for('jm')
     after = _snapshot_files()
     new_files = [
         Path(p) for p, m in after.items()
@@ -456,25 +478,31 @@ def _patch_jm_comicinfo(meta_map: dict[str, tuple[str, str, str, int]],
         match = re.search(r'\[JM(\d+)\]', cbz.name)
         if not match:
             continue
-        info = meta_map.get(match.group(1))
-        if not info:
+        meta = meta_map.get(match.group(1))
+        if not meta:
             continue
         try:
-            series, title, writer, number = info
-            info_bytes = _jm_comicinfo(series, title, writer, number)
-            # 先把原 zip 内容读出，再重写并加入 ComicInfo.xml
-            with zipfile.ZipFile(cbz, 'r') as src:
-                entries = [(n, src.read(n)) for n in src.namelist()
-                           if n.lower() != 'comicinfo.xml']
-            tmp = cbz.with_suffix('.cbz.tmp')
-            with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as out:
-                for name, data in entries:
-                    out.writestr(name, data)
-                out.writestr('ComicInfo.xml', info_bytes)
-            tmp.replace(cbz)
-            job_log(f'已写入 ComicInfo.xml：{cbz.name}')
+            folder, series, title, writer, number = _jm_meta(meta)
+            dest_dir = out_root / _safe_name(folder)
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = dest_dir / f'{_safe_name(series)}-{number}.cbz'
+
+            # 先把 ComicInfo.xml 追加进 zip（'a' 模式，不动已有图片数据）
+            with zipfile.ZipFile(cbz, 'a', zipfile.ZIP_DEFLATED) as out:
+                if 'ComicInfo.xml' not in out.namelist():
+                    out.writestr('ComicInfo.xml', _jm_comicinfo(series, title, writer, number))
+
+            if cbz.resolve() != dest.resolve():
+                if dest.exists():
+                    dest.unlink()
+                try:
+                    cbz.replace(dest)
+                except OSError:
+                    shutil.copy2(cbz, dest)
+                    cbz.unlink()
+            job_log(f'整理完成：{dest.relative_to(out_root)}')
         except Exception as exc:
-            job_log(f'写入 ComicInfo.xml 失败（不影响下载）：{cbz.name} - {exc}')
+            job_log(f'整理 JM 文件失败（不影响下载）：{cbz.name} - {exc}')
 
 
 def run_jm_job(job_id: str, req: dict[str, Any]) -> None:
@@ -497,23 +525,25 @@ def run_jm_job(job_id: str, req: dict[str, Any]) -> None:
         albums = []
 
     jm_out = output_dir_for('jm')
-    meta_map: dict[str, tuple[str, str, str, int]] = {}
+    # value: (作品名, 标题, 作者, 序号, 作品JM号)；作品JM号把同一本的各话归到同一目录
+    meta_map: dict[str, tuple] = {}
     before = _snapshot_files() if fmt == 'cbz' else {}
     if fmt == 'cbz':
-        # 下载前取详情，建立 id → (系列, 标题, 作者, 序号)，供打包后补写元数据
+        # 下载前取详情，供打包后写元数据与按作品重命名归档
         try:
             client = option.new_jm_client()
             for aid in albums:
                 detail = client.get_album_detail(aid)
                 writer = ', '.join(detail.authors or [])
-                meta_map[aid] = (detail.title, detail.title, writer, 1)
+                meta_map[aid] = (detail.title, detail.title, writer, 1, aid)
             for pid in photos:
                 detail = client.get_photo_detail(pid)
                 series = getattr(detail, 'from_album', None)
                 series_title = series.title if series else detail.title
+                album_id = getattr(series, 'id', None) or pid
                 writer = detail.author or ''
                 meta_map[pid] = (series_title, detail.title, writer,
-                                 int(getattr(detail, 'index', 0) or 0))
+                                 int(getattr(detail, 'index', 0) or 0), album_id)
         except Exception as exc:
             job_log(f'获取 JM 元数据失败（不影响下载）：{exc}')
 
@@ -525,7 +555,7 @@ def run_jm_job(job_id: str, req: dict[str, Any]) -> None:
         jm.download_photo(pid, option, extra=zip_extra('photo', jm_out) if fmt == 'cbz' else None)
 
     if fmt == 'cbz' and meta_map:
-        _patch_jm_comicinfo(meta_map, before)
+        _patch_jm_comicinfo(meta_map, before, jm_out)
 
 
 def run_kmoe_job(job_id: str, req: dict[str, Any]) -> None:
@@ -584,9 +614,11 @@ def run_kmoe_job(job_id: str, req: dict[str, Any]) -> None:
         vol_ids = [v['vol_id'] for v in detail['volumes']]
     job_log(f'本次下载 {len(vol_ids)} 卷')
 
-    # 每部作品单独一个目录，避免整部下载时所有卷平铺在 output/ 根目录
+    # 每部作品单独一个目录：作品名-作者（作者取自作品详情）
     safe_series = re.sub(r'[\\/:*?"<>|]+', '_', detail['title']).strip() or 'KMoe'
-    comic_dir = output_dir_for('kmoe') / f'[KMoe]{safe_series}'
+    safe_writer = re.sub(r'[\\/:*?"<>|]+', '_', ', '.join(detail.get('authors') or [])).strip()
+    folder_name = f'{safe_series}-{safe_writer}' if safe_writer else safe_series
+    comic_dir = output_dir_for('kmoe') / folder_name
     comic_dir.mkdir(parents=True, exist_ok=True)
     job_log(f'输出目录：{comic_dir}')
 
