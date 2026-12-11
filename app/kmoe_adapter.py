@@ -93,6 +93,53 @@ async def check_session(cookies: dict[str, str]) -> dict[str, Any] | None:
         await client.close()
 
 
+async def search(cookies: dict[str, str], keyword: str, page: int = 1,
+                 language: str = 'all', preferred_mirror: str | None = None) -> dict[str, Any]:
+    """搜索漫画。language: all/ch/jp/en/oth；返回统一结果，含语言标签以区分同一作品的多语言版本。"""
+    kmoe = _kmoe()
+    client = make_client(cookies, preferred_mirror)
+    try:
+        response = await kmoe.search.search(client, keyword, page=page, language=language)
+        results = []
+        for item in response.results:
+            results.append({
+                'comic_id': item.comic_id,
+                'title': item.title,
+                'authors': list(item.authors or []),
+                'cover_url': item.cover_url,
+                'language': item.language or '',
+                'status': item.status or '',
+                'last_update': item.last_update or '',
+                'score': item.score,
+            })
+        return {
+            'results': results,
+            'total_pages': response.total_pages,
+            'current_page': response.current_page,
+            'active_mirror': getattr(client, 'active_mirror', ''),
+        }
+    finally:
+        await client.close()
+
+
+def comicinfo_xml(series: str, title: str, writer: str, number: int) -> bytes:
+    """生成只含四个字段的 ComicInfo.xml：Series / Title / Writer / Number。"""
+    def esc(value: str) -> str:
+        return (value.replace('&', '&amp;').replace('<', '&lt;')
+                .replace('>', '&gt;').replace('"', '&quot;'))
+
+    xml = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<ComicInfo>\n'
+        f'  <Series>{esc(series)}</Series>\n'
+        f'  <Title>{esc(title)}</Title>\n'
+        f'  <Writer>{esc(writer)}</Writer>\n'
+        f'  <Number>{int(number)}</Number>\n'
+        '</ComicInfo>\n'
+    )
+    return xml.encode('utf-8')
+
+
 def _volume_dict(v: Any) -> dict[str, Any]:
     return {
         'vol_id': str(v.vol_id),
@@ -357,8 +404,11 @@ def epub_images_in_order(zf: zipfile.ZipFile) -> list[str]:
     return resolved
 
 
-def epub_to_cbz(epub: Path, cbz: Path) -> int:
-    """把 EPUB 中的图片按阅读顺序打包成标准 CBZ，返回图片数。"""
+def epub_to_cbz(epub: Path, cbz: Path, comic_info: bytes | None = None) -> int:
+    """把 EPUB 中的图片按阅读顺序打包成标准 CBZ，返回图片数。
+
+    comic_info 非空时写入 ComicInfo.xml（Series/Title/Writer/Number）。
+    """
     if not zipfile.is_zipfile(epub):
         raise RuntimeError('下载文件不是有效的 EPUB（ZIP）')
     cbz.parent.mkdir(parents=True, exist_ok=True)
@@ -374,6 +424,8 @@ def epub_to_cbz(epub: Path, cbz: Path) -> int:
                     ext = '.jpg'
                 out.writestr(f'{count + 1:05d}{ext}', src.read(name))
                 count += 1
+            if comic_info:
+                out.writestr('ComicInfo.xml', comic_info)
     return count
 
 
@@ -386,6 +438,10 @@ def run_job_sync(cookies: dict[str, str], detail: dict[str, Any], vol_ids: list[
     async def runner() -> list[dict[str, Any]]:
         client = make_client(cookies, detail.get('active_mirror'))
         results: list[dict[str, Any]] = []
+        series = detail.get('title') or 'KMoe'
+        writer = ', '.join(detail.get('authors') or [])
+        # 卷序号取该卷在整部作品卷列表中的位置（1 起），而非本次勾选的顺序
+        vol_number = {v['vol_id']: i for i, v in enumerate(detail['volumes'], 1)}
         try:
             for index, vol_id in enumerate(vol_ids, 1):
                 vol = next((v for v in detail['volumes'] if v['vol_id'] == vol_id), None)
@@ -404,7 +460,8 @@ def run_job_sync(cookies: dict[str, str], detail: dict[str, Any], vol_ids: list[
                 safe_vol = re.sub(r'[\\/:*?"<>|]+', '_', title).strip()
                 # out_dir 已经是单部作品目录，文件名只用卷名，不再重复作品名
                 cbz = out_dir / f'{safe_vol}.cbz'
-                pages = epub_to_cbz(epub, cbz)
+                info = comicinfo_xml(series, title, writer, vol_number.get(vol_id, index))
+                pages = epub_to_cbz(epub, cbz, info)
                 epub.unlink(missing_ok=True)
                 results.append({
                     'vol_id': vol_id, 'title': title, 'path': str(cbz),

@@ -87,6 +87,10 @@ details.card > summary { cursor: pointer; font-weight: 600; font-size: 15px; }
 .vol-cost.warn { color: var(--warn); }
 .vol-cost.err { color: var(--err); }
 .tag { display: inline-block; padding: 0 7px; border-radius: 5px; background: var(--bg); border: 1px solid var(--border); font-size: 11px; color: var(--muted); }
+.lang-zh { color: var(--ok); border-color: var(--ok); }
+.lang-jp { color: var(--accent); border-color: var(--accent); }
+.lang-en { color: var(--warn); border-color: var(--warn); }
+.lang-other { color: var(--muted); border-color: var(--border); }
 .quota-bar {
   display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   padding: 9px 12px; margin-bottom: 12px; border-radius: 8px;
@@ -153,7 +157,16 @@ details.card > summary { cursor: pointer; font-weight: 600; font-size: 15px; }
         <span class="quota-value" id="kmoeQuotaText">加载中…</span>
         <button class="small secondary" onclick="loadQuota('kmoe')">刷新额度</button>
       </div>
-      <label for="kmoeRef">漫画链接或书号（例如 <code>https://koz.moe/c/18488.htm</code> 或 <code>18488</code>）</label>
+      <div class="row">
+        <div><label for="kmoeQuery">搜索漫画（书名 / 作者）</label><input id="kmoeQuery" placeholder="例如：进击的巨人"></div>
+        <div><label for="kmoeLang">语言筛选</label><select id="kmoeLang"><option value="all">全部语言</option><option value="ch">中文</option><option value="jp">日文</option><option value="en">英文</option><option value="oth">其他</option></select></div>
+      </div>
+      <div class="row">
+        <div><label>&nbsp;</label><button id="kmoeSearch" class="small secondary">搜索漫画</button></div>
+        <div><label for="kmoeSearchPage">页码</label><input id="kmoeSearchPage" type="number" min="1" value="1" style="max-width:90px"></div>
+      </div>
+      <div id="kmoeResults" class="vol-list hidden"><div class="hint" id="kmoeResultTitle"></div><div id="kmoeResultItems"></div><div class="row" id="kmoePager" style="margin-top:8px"><button class="small secondary" onclick="kmoePrevPage()">上一页</button><button class="small secondary" onclick="kmoeNextPage()">下一页</button></div></div>
+      <label for="kmoeRef" style="margin-top:12px">漫画链接或书号（搜索点选会自动填入）</label>
       <input id="kmoeRef" placeholder="粘贴详情页链接，或直接填书号">
       <div class="row">
         <div><label for="kmoeMirror">指定镜像（留空自动故障转移）</label><select id="kmoeMirror"><option value="">自动</option><option value="kxx.moe">kxx.moe</option><option value="kzz.moe">kzz.moe</option><option value="koz.moe">koz.moe</option></select></div>
@@ -222,6 +235,7 @@ details.card > summary { cursor: pointer; font-weight: 600; font-size: 15px; }
 <script>
 const $ = (id) => document.getElementById(id);
 let pollTimer = null, currentJobId = null, currentSite = 'jm', kmoeDetail = null, zlibBooks = [], listAccountsCache = [], kmoeQuota = null;
+let kmoeSearchState = {keyword:'', page:1, totalPages:1};
 
 function siteLabel(site) {
   return {jm:'JM', kmoe:'KMoe', zlib:'Z-Library'}[site] || site || 'JM';
@@ -403,6 +417,56 @@ function updateVolCost() {
   el.textContent = text;
   el.className = 'vol-cost ' + cls;
 }
+
+const LANG_CLASS = {'中文':'zh','日語':'jp','日文':'jp','英文':'en','英语':'en'};
+function langTag(lang) {
+  if (!lang) return '';
+  const cls = LANG_CLASS[lang] || 'other';
+  return `<span class="tag lang-${cls}">${esc(lang)}</span>`;
+}
+
+function selectKmoeComic(comicId) {
+  $('kmoeRef').value = comicId;
+  // 自动拉取卷列表
+  $('loadVolumes').click();
+}
+
+function kmoePrevPage() { if (kmoeSearchState.page > 1) runKmoeSearch(kmoeSearchState.page - 1); }
+function kmoeNextPage() { if (kmoeSearchState.page < kmoeSearchState.totalPages) runKmoeSearch(kmoeSearchState.page + 1); }
+
+async function runKmoeSearch(page) {
+  const keyword = $('kmoeQuery').value.trim();
+  if (!keyword) { alert('请输入搜索关键词'); return; }
+  const language = $('kmoeLang').value;
+  page = page || 1;
+  kmoeSearchState.keyword = keyword;
+  kmoeSearchState.page = page;
+  $('kmoeResultTitle').textContent = '正在搜索...';
+  $('kmoeResults').classList.remove('hidden');
+  try {
+    const r = await fetch('/api/kmoe/search', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({keyword, language, page, mirror:$('kmoeMirror').value})});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || '搜索失败');
+    const items = d.results || [];
+    kmoeSearchState.totalPages = d.total_pages || 1;
+    $('kmoeResultTitle').textContent = `找到 ${items.length} 项 · 第 ${d.current_page}/${d.total_pages} 页 · 点击标题获取卷列表`;
+    $('kmoeResultItems').innerHTML = items.length ? items.map(b => {
+      const authors = (b.authors || []).join('、');
+      return `<label class="vol-item"><input type="radio" name="kmoePick" value="${esc(b.comic_id)}" onchange="selectKmoeComic(this.value)">
+       <span>${langTag(b.language)} ${esc(b.title)}</span>
+       <small>${authors ? esc(authors) + ' · ' : ''}${esc(b.status || '')}${b.score ? ' · 评分 ' + esc(b.score) : ''}${b.last_update ? ' · ' + esc(b.last_update) : ''}</small></label>`;
+    }).join('') : '<div class="hint">没有找到结果，试试更短的关键词或切换语言筛选。</div>';
+    $('kmoePager').style.display = kmoeSearchState.totalPages > 1 ? 'flex' : 'none';
+    $('kmoeSearchPage').value = d.current_page || page;
+  } catch (e) { $('kmoeResultTitle').textContent = '搜索失败：' + e.message; }
+}
+
+$('kmoeSearch').addEventListener('click', () => runKmoeSearch(1));
+$('kmoeSearchPage').addEventListener('change', () => {
+  const p = parseInt($('kmoeSearchPage').value, 10);
+  if (p >= 1) runKmoeSearch(p);
+});
 
 $('loadVolumes').addEventListener('click', async () => {
   const ref = $('kmoeRef').value.trim();

@@ -347,6 +347,13 @@ class KmoeDetailRequest(BaseModel):
     mirror: str = ''
 
 
+class KmoeSearchRequest(BaseModel):
+    keyword: str
+    page: int = 1
+    language: str = 'all'
+    mirror: str = ''
+
+
 class ZlibSearchRequest(BaseModel):
     query: str
     format: str = 'epub'
@@ -422,6 +429,54 @@ def expand_album_to_photos(option: Any, album_ids: list[str]) -> list[str]:
     return result
 
 
+def _jm_comicinfo(series: str, title: str, writer: str, number: int) -> bytes:
+    """生成 JM 的 ComicInfo.xml（Series/Title/Writer/Number 四字段）。"""
+    def esc(value: str) -> str:
+        return (str(value).replace('&', '&amp;').replace('<', '&lt;')
+                .replace('>', '&gt;').replace('"', '&quot;'))
+    xml = ('<?xml version="1.0" encoding="utf-8"?>\n<ComicInfo>\n'
+           f'  <Series>{esc(series)}</Series>\n'
+           f'  <Title>{esc(title)}</Title>\n'
+           f'  <Writer>{esc(writer)}</Writer>\n'
+           f'  <Number>{int(number)}</Number>\n'
+           '</ComicInfo>\n')
+    return xml.encode('utf-8')
+
+
+def _patch_jm_comicinfo(meta_map: dict[str, tuple[str, str, str, int]],
+                        before: dict[str, float]) -> None:
+    """下载完成后，给本次新增的 JM cbz 补写 ComicInfo.xml。"""
+    import zipfile
+    after = _snapshot_files()
+    new_files = [
+        Path(p) for p, m in after.items()
+        if p.lower().endswith('.cbz') and (p not in before or before[p] != m)
+    ]
+    for cbz in new_files:
+        match = re.search(r'\[JM(\d+)\]', cbz.name)
+        if not match:
+            continue
+        info = meta_map.get(match.group(1))
+        if not info:
+            continue
+        try:
+            series, title, writer, number = info
+            info_bytes = _jm_comicinfo(series, title, writer, number)
+            # 先把原 zip 内容读出，再重写并加入 ComicInfo.xml
+            with zipfile.ZipFile(cbz, 'r') as src:
+                entries = [(n, src.read(n)) for n in src.namelist()
+                           if n.lower() != 'comicinfo.xml']
+            tmp = cbz.with_suffix('.cbz.tmp')
+            with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as out:
+                for name, data in entries:
+                    out.writestr(name, data)
+                out.writestr('ComicInfo.xml', info_bytes)
+            tmp.replace(cbz)
+            job_log(f'已写入 ComicInfo.xml：{cbz.name}')
+        except Exception as exc:
+            job_log(f'写入 ComicInfo.xml 失败（不影响下载）：{cbz.name} - {exc}')
+
+
 def run_jm_job(job_id: str, req: dict[str, Any]) -> None:
     jm = load_jmcomic()
     albums, photos = parse_ids(req['ids'], req['id_type'])
@@ -442,12 +497,35 @@ def run_jm_job(job_id: str, req: dict[str, Any]) -> None:
         albums = []
 
     jm_out = output_dir_for('jm')
+    meta_map: dict[str, tuple[str, str, str, int]] = {}
+    before = _snapshot_files() if fmt == 'cbz' else {}
+    if fmt == 'cbz':
+        # 下载前取详情，建立 id → (系列, 标题, 作者, 序号)，供打包后补写元数据
+        try:
+            client = option.new_jm_client()
+            for aid in albums:
+                detail = client.get_album_detail(aid)
+                writer = ', '.join(detail.authors or [])
+                meta_map[aid] = (detail.title, detail.title, writer, 1)
+            for pid in photos:
+                detail = client.get_photo_detail(pid)
+                series = getattr(detail, 'from_album', None)
+                series_title = series.title if series else detail.title
+                writer = detail.author or ''
+                meta_map[pid] = (series_title, detail.title, writer,
+                                 int(getattr(detail, 'index', 0) or 0))
+        except Exception as exc:
+            job_log(f'获取 JM 元数据失败（不影响下载）：{exc}')
+
     for aid in albums:
         job_log(f'下载本子 JM{aid}')
         jm.download_album(aid, option, extra=zip_extra('album', jm_out) if fmt == 'cbz' else None)
     for pid in photos:
         job_log(f'下载章节 JM{pid}')
         jm.download_photo(pid, option, extra=zip_extra('photo', jm_out) if fmt == 'cbz' else None)
+
+    if fmt == 'cbz' and meta_map:
+        _patch_jm_comicinfo(meta_map, before)
 
 
 def run_kmoe_job(job_id: str, req: dict[str, Any]) -> None:
@@ -918,6 +996,21 @@ async def test_auth() -> dict[str, Any]:
     if not acc:
         return {'ok': False, 'message': '当前未配置 JM 登录凭证'}
     return await test_account(acc['id'])
+
+
+# KMoe 搜索
+@app.post('/api/kmoe/search')
+async def kmoe_search(req: KmoeSearchRequest) -> dict[str, Any]:
+    acc = accounts.get_active('kmoe', secrets=True)
+    if not acc:
+        raise HTTPException(status_code=400, detail='请先添加并启用 KMoe 账号')
+    from . import kmoe_adapter as ka
+    try:
+        cookies = await kmoe_valid_cookies(acc)
+        return await ka.search(cookies, req.keyword, page=req.page,
+                               language=req.language, preferred_mirror=req.mirror or None)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 # KMoe 卷列表
