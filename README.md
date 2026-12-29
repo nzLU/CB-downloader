@@ -4,39 +4,21 @@
 
 | 站点 | 输入 | 输出 | 说明 |
 |---|---|---|---|
-| **JM 禁漫** | 本子 ID / 章节 ID，多个用逗号或空格分隔 | 标准 `.cbz` | 保留多章节目录结构 |
-| **KMoe**（koz.moe 等） | 详情页链接或书号 | 标准 `.cbz` | 下载 EPUB 后按阅读顺序解包图片重组，每部作品单独一个文件夹 |
+| **JM 禁漫** | 顶部「JM」标签内搜索（关键词 / 车号，每页 16 条，封面点选可多选），或直接填车号 | 标准 `.cbz` | 保留多章节目录结构 |
+| **KMoe**（koz.moe 等） | 搜索封面点选，或填详情页链接 / 书号 | 标准 `.cbz` | 下载 EPUB 后按阅读顺序解包图片重组，每部作品单独一个文件夹 |
 | **Z-Library** | 简单搜索 / 书籍链接 / `id/hash` | **原始格式** `.epub` `.pdf` `.mobi` 等 | 不转 CBZ，保留原始排版 |
 
-任务支持**串行队列**：前一个在下载时也能继续提交后面的，按 FIFO 顺序执行，排队中的任务可以取消。后端空闲后自动休眠（只留约 20MB 守护进程），首次访问自动唤醒。
+搜索结果以封面卡片展示，右下角显示页数（有数据才显示：JM 通过单本详情懒加载，KMoe 显示卷列表汇总页数，Z-Library 取搜索接口返回值）。任务支持**串行队列**：前一个在下载时也能继续提交后面的，按 FIFO 顺序执行，排队中的任务可以取消。后端空闲后自动休眠（只留约 20MB 守护进程），首次访问自动唤醒。
+
+页面只有顶部一套站点标签（KMoe → Z-Library → JM），切换站点时「任务队列」和「下载记录」同步只显示该站内容，各站额度也会自动刷新。
 
 ---
 
 ## 一、快速部署
 
-### 极空间 NAS（图形界面）
-
-1. 在极空间文件管理器里新建目录，例如 `/volume1/docker/CB-downloader`；
-2. 把本仓库的文件上传进去（`.gitignore` 里列出的内容不用传）；
-3. 确认目录下有 `docker-compose.yml`、`Dockerfile`、`requirements.txt` 和 `app/` 文件夹；
-4. Docker → 项目 / Compose → 新建，项目路径选刚才的目录，启动；
-5. 浏览器打开 `http://极空间IP:18080`。
-
-> 本镜像是**本地构建型**（`build: .`），不是从 Docker Hub 拉取。更新代码后需要重新构建镜像并重建容器，只重启容器不会生效。
-
-### 通用 Docker / Linux
-
-```bash
-git clone https://github.com/nzLU/CB-downloader.git
-cd CB-downloader
-docker compose up -d --build
-```
-
-访问 `http://服务器IP:18080`。
-
 ### 从 Docker Hub 拉取（推荐，不用上传源码）
 
-镜像已发布到 Docker Hub，部署时只需一个 compose 文件，不用把源码传到 NAS：
+镜像已发布到 Docker Hub，部署时只需一个 compose 文件：
 
 ```bash
 mkdir -p CB-downloader && cd CB-downloader
@@ -44,17 +26,28 @@ curl -O https://raw.githubusercontent.com/nzLU/CB-downloader/main/docker-compose
 docker compose -f docker-compose.hub.yml up -d
 ```
 
-国内拉取慢的话，用下面的「镜像加速」方案，或者把 compose 里的 `image` 换成加速地址：
+支持多架构（`linux/amd64` / `linux/arm64`），极空间、群晖、飞牛等 NAS 都能使用。镜像由 GitHub Actions 自动构建并推送，本地和 NAS 不需要登录 Docker Hub。
 
-```yaml
-image: docker.xuanyuan.me/3thousandboat/cb-downloader:latest
+### 极空间 NAS（图形界面）
+
+1. 在文件管理器里新建目录，例如 `/volume1/docker/CB-downloader`；
+2. 把 `docker-compose.hub.yml` 放进去，按需要新建 `.env`（见下节）；
+3. Docker → 项目 / Compose → 新建，项目路径选刚才的目录，选用该 compose 文件启动；
+4. 浏览器打开 `http://极空间IP:18080`。
+
+也可以在极空间 Compose 里直接填写镜像 `3thousandboat/cb-downloader:latest`。
+
+### 本地构建
+
+```bash
+git clone https://github.com/nzLU/CB-downloader.git
+cd CB-downloader
+docker compose up -d --build
 ```
 
-也支持多架构（`linux/amd64` / `linux/arm64`），极空间、群晖、飞牛等 NAS 都能拉。
+访问 `http://服务器IP:18080`。修改源码后需重新构建镜像并重建容器，只重启容器不会生效。
 
 ### 容器参数速查
-
-如果不用 compose、手动创建容器，参数如下：
 
 | 项 | 值 |
 |---|---|
@@ -69,7 +62,7 @@ image: docker.xuanyuan.me/3thousandboat/cb-downloader:latest
 
 ## 二、三个成品目录分别指定
 
-`downloads/` 用来存账号库和临时工作区，**不要删除**。三个站点的成品目录通过 `.env` 单独指定宿主机路径：
+`downloads/` 用来存账号库、封面缓存和临时工作区，**不要删除**。三个站点的成品目录通过 `.env` 单独指定宿主机路径：
 
 ```env
 JM_OUTPUT_DIR=/volume1/docker/CB-downloader/output/jm
@@ -84,6 +77,14 @@ ZLIB_OUTPUT_DIR=/volume1/docker/CB-downloader/books/zlib
 - 不填则默认都在 `./downloads/output` 下（Z-Library 默认在 `./downloads/output/zlib`）；
 - 三个目录可以指向不同硬盘，也可以共用同一个。
 
+文件命名：
+
+- **JM**：文件夹 `[JM号] 作品名-作者`，CBZ 为 `作品名-Number.cbz`；
+- **KMoe**：文件夹 `作品名-作者`，CBZ 为 `作品名-Number.cbz`（无作者时退化为作品名）；
+- **Z-Library**：`书名 (作者) [年份].epub`（缺字段时自动省略）。
+
+JM 和 KMoe 生成的 CBZ 会附带 `ComicInfo.xml`（`Series` / `Title` / `Writer` / `Number` 四个字段），便于 Komga 等漫画库识别作品、作者与卷号；Z-Library 保留原始文件，不写入该文件。
+
 ---
 
 ## 三、账号与安全
@@ -97,8 +98,10 @@ ZLIB_OUTPUT_DIR=/volume1/docker/CB-downloader/books/zlib
 
 额度提醒：
 
-- **KMoe**：账号有下载额度，每月 **29 日 0 点（北京时间）**刷新；
+- **KMoe**：账号有下载额度，每月 **29 日 0 点（北京时间）**刷新；勾选卷列表时会实时估算本次消耗；
 - **Z-Library**：按账号等级有每日下载上限，搜索和下载前可以在网页里查到剩余额度。
+
+额度结果在内存中缓存 120 秒，切换标签直接显示缓存值；点「刷新额度」强制回源，查询失败时回退显示上次成功的结果。
 
 ---
 
@@ -126,64 +129,35 @@ HTTPS_PROXY=http://代理地址:端口
 
 ---
 
-## 五、Docker Hub 国内加速
-
-Docker Hub 在国内直连慢是常态，两个方案任选其一（**只影响拉取镜像，不影响使用**）：
-
-**方案 A：给 Docker 配镜像加速（推荐）**
-
-在极空间 Docker 设置里找到「镜像加速 / registry-mirrors」，填入：
-
-```text
-https://docker.xuanyuan.me
-```
-
-保存后重启 Docker 服务。这是国内仍在维护的合规加速源，支持群晖、极空间、飞牛、威联通等 NAS。免费版可能限速，追求稳定可以用它的专业版专属域名。
-
-其他源现状（2026-12）：
-
-- 网易云 `hub-mirror.c.163.com`：**已停用**，别再配置；
-- 阿里云 `xxx.mirror.aliyuncs.com`：只在本账号 ECS 有效，且已停止同步最新镜像；
-- 腾讯云 `mirror.ccs.tencentyun.com`：只在腾讯云内网有效。
-
-**方案 B：直接用加速域名拉镜像**
-
-不改 Docker 设置，只把 compose 里的 `image` 换成：
-
-```yaml
-image: docker.xuanyuan.me/3thousandboat/cb-downloader:latest
-```
-
-> 注意：轩辕镜像这类第三方加速源只做缓存，镜像内容由本仓库构建。**如果你对第三方源有顾虑**，最稳妥的还是本地 `build: .` 构建（用 `docker-compose.yml`，配合 GitHub 上下载源码）。
-
-**关于推送**：镜像由 GitHub Actions 在境外服务器构建并推送，你本地和 NAS 都不需要梯子，也不需要 Docker Hub 账号登录。
-
----
-
-## 六、其他配置
+## 五、其他配置与数据
 
 `.env` 里可选：
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `IDLE_TIMEOUT_MINUTES` | `5` | 空闲多少分钟后停掉后端省内存；`0` 表示不休眠 |
+| `COVER_CACHE_TTL_DAYS` | `30` | 封面缓存保留天数，超过此天数未访问的封面自动清理 |
 | `HTTP_PROXY` / `HTTPS_PROXY` | 空 | 容器出口代理 |
 | `ZLIB_API_HOSTS` | 空 | 手动指定 Z-Library 网关，逗号分隔 |
+| `ZLIB_DISCOVERY_HOSTS` | 空 | 手动指定域名发现入口 |
+| `ZLIB_DOMAIN` | 空 | 手动指定内容域名 |
 
-网页「下载记录」按任务显示历史：一次任务算一条（比如下载一部漫画的 20 卷只显示一条，点开可看全部 20 个文件的路径），含时间、站点、文件数、大小和保存路径。记录自动存在 `downloads/.history.json`，容器重建也不丢；每条可单独删除，也可一键清空（只删记录，不动已下载的文件）。
+封面缓存在 `downloads/.cover_cache`（隐藏目录，不进入成品和历史扫描），按 30 天未访问自动清理，命中时刷新访问时间；删除后下次浏览封面会自动重新拉取，不影响已下载的漫画。
+
+网页「下载记录」按顶部选中的站点单独显示：一次任务算一条（比如下载一部漫画的 20 卷只显示一条，点开可看全部 20 个文件的路径），含时间、文件数、大小和保存路径。记录自动存在 `downloads/.history.json`，容器重建也不丢；每条可单独删除，也可一键清空当前站点记录（只删记录，不动已下载的文件）。
 
 ---
 
-## 七、项目结构
+## 六、项目结构
 
 ```
 CB-downloader/
 ├── app/
-│   ├── main.py            # FastAPI 后端、任务队列、进度、记录接口
-│   ├── supervisor.py      # 轻量守护进程：空闲休眠 / 访问唤醒
+│   ├── main.py            # FastAPI 后端、任务队列、搜索/封面代理、进度、记录接口
+│   ├── supervisor.py      # 轻量守护进程：空闲休眠 / 访问唤醒 / 异常自愈
 │   ├── accounts.py        # 多站点账号库（脱敏展示）
 │   ├── history.py         # 下载历史（按任务聚合，持久化）
-│   ├── kmoe_adapter.py    # KMoe：登录 / 卷列表 / EPUB → CBZ
+│   ├── kmoe_adapter.py    # KMoe：登录 / 搜索 / 卷列表 / EPUB → CBZ / ComicInfo.xml
 │   ├── zlib_adapter.py    # Z-Library：搜索 / 下载 / 域名发现与自检
 │   ├── static/index.html  # 单页 Web UI
 │   └── __init__.py
@@ -199,7 +173,7 @@ CB-downloader/
 
 ---
 
-## 八、开源致谢
+## 七、开源致谢
 
 本项目站在以下开源项目的肩膀上，特此感谢（以下项目均为 MIT 许可证）：
 
@@ -213,6 +187,6 @@ CB-downloader/
 
 ---
 
-## 九、免责声明
+## 八、免责声明
 
 本项目仅供个人学习与研究使用，请遵守所在地区的法律法规，仅下载你有权获取的内容。项目不提供任何绕过付费、验证码或风控的功能，也不对第三方站点的可用性、内容或账号安全负责。使用第三方站点服务产生的后果由使用者自行承担。
