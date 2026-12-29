@@ -251,8 +251,8 @@ def test_login(email: str, password: str) -> dict[str, Any]:
     }
 
 
-def profile(tokens: dict[str, str]) -> dict[str, Any]:
-    return _request('GET', '/eapi/user/profile', tokens=tokens)
+def profile(tokens: dict[str, str], timeout: float = 30.0) -> dict[str, Any]:
+    return _request('GET', '/eapi/user/profile', tokens=tokens, timeout=timeout)
 
 
 def parse_ref(text: str) -> tuple[str, str | None]:

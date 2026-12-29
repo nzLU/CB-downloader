@@ -175,7 +175,7 @@ details.card > summary { cursor: pointer; font-weight: 600; font-size: 15px; }
       <div class="quota-bar" id="kmoeQuota">
         <span class="quota-label">KMoe 额度</span>
         <span class="quota-value" id="kmoeQuotaText">加载中…</span>
-        <button class="small secondary" onclick="loadQuota('kmoe')">刷新额度</button>
+        <button class="small secondary" onclick="loadQuota('kmoe', true)">刷新额度</button>
       </div>
       <div class="row">
         <div><label for="kmoeQuery">搜索漫画（书名 / 作者）</label><input id="kmoeQuery" placeholder="例如：进击的巨人"></div>
@@ -209,7 +209,7 @@ details.card > summary { cursor: pointer; font-weight: 600; font-size: 15px; }
       <div class="quota-bar" id="zlibQuota">
         <span class="quota-label">Z-Library 额度</span>
         <span class="quota-value" id="zlibQuotaText">加载中…</span>
-        <button class="small secondary" onclick="loadQuota('zlib')">刷新额度</button>
+        <button class="small secondary" onclick="loadQuota('zlib', true)">刷新额度</button>
       </div>
       <div class="row">
         <div><label for="zlibQuery">简单搜索（书名 / 作者 / ISBN）</label><input id="zlibQuery" placeholder="例如：Deep Work"></div>
@@ -387,18 +387,25 @@ function quotaText(site, d) {
   return { text, cls: 'ok' };
 }
 
-async function loadQuota(site) {
+async function loadQuota(site, force) {
   const textId = site === 'kmoe' ? 'kmoeQuotaText' : 'zlibQuotaText';
   const el = $(textId);
   if (!el) return;
-  el.textContent = '查询中…'; el.className = 'quota-value';
+  if (force || el.textContent === '加载中…') {
+    el.textContent = '查询中…'; el.className = 'quota-value';
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
   try {
-    const d = await (await fetch('/api/quota/' + site)).json();
+    const url = '/api/quota/' + site + (force ? '?refresh=1' : '');
+    const d = await (await fetch(url, {signal: ctrl.signal})).json();
     if (site === 'kmoe') kmoeQuota = d.ok ? d : null;
     const r = quotaText(site, d);
     el.textContent = r.text; el.className = 'quota-value ' + r.cls;
     if (site === 'kmoe') updateVolCost();  // 额度变化后重算勾选消耗
-  } catch (e) { el.textContent = '额度查询失败：' + e.message; el.className = 'quota-value err'; }
+  } catch (e) {
+    el.textContent = '额度查询超时，请点刷新重试'; el.className = 'quota-value err';
+  } finally { clearTimeout(timer); }
 }
 
 async function testAccount(id) {
@@ -417,7 +424,7 @@ async function testAccount(id) {
     }
     $('accStatus').textContent = msg;
     const site = listAccountsCache.find(a => a.id === id)?.site;
-    if (site === 'kmoe' || site === 'zlib') loadQuota(site);
+    if (site === 'kmoe' || site === 'zlib') loadQuota(site, true);
   } catch (e) { $('accStatus').textContent = '验证失败：' + e.message; }
 }
 async function activateAccount(id) {
@@ -793,7 +800,7 @@ async function pollJob() {
       setTimeout(loadFiles, 800);  // 等历史记录落盘后再刷新
       loadJobs();
       const site = job.site || currentSite;
-      if (site === 'kmoe' || site === 'zlib') setTimeout(() => loadQuota(site), 800);
+      if (site === 'kmoe' || site === 'zlib') setTimeout(() => loadQuota(site, true), 800);
     }
   } catch (e) { $('logs').textContent = '轮询失败：' + e.message; }
 }

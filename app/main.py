@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -845,8 +845,19 @@ threading.Thread(target=idle_gc_loop, name='idle-gc', daemon=True).start()
 
 # ---- 搜索与封面代理 ---------------------------------------------------------
 
-# JM 搜索/详情/封面属于轻量查询，限制并发避免打满线程池、拖垮额度等其他接口
-JM_QUERY_SEM = threading.Semaphore(3)
+# JM 搜索/详情/封面属于轻量查询：用独立线程池 + 异步信号量隔离，
+# 绝不与额度查询等接口共用 asyncio 默认线程池，避免 JM 站点慢时拖垮整个服务。
+JM_QUERY_EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix='jmquery')
+JM_QUERY_ASYNC_SEM = asyncio.Semaphore(3)
+QUOTA_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+QUOTA_CACHE_TTL = 120  # 秒；切换标签先给缓存值，点「刷新额度」强制回源
+QUOTA_TIMEOUT = 15     # 秒；单次额度查询总超时
+
+
+async def _run_jm_query(fn, *args):
+    """在独立线程池里执行轻量 JM 查询，异步等待名额，不占用默认线程池。"""
+    async with JM_QUERY_ASYNC_SEM:
+        return await asyncio.wrap_future(JM_QUERY_EXECUTOR.submit(fn, *args))
 
 
 def _jm_query_option() -> Any:
@@ -865,24 +876,19 @@ def _jm_detail_info(aid: str) -> dict[str, Any]:
     cached = JM_DETAIL_CACHE.get(aid)
     if cached and now - cached[0] < JM_DETAIL_CACHE_TTL:
         return cached[1]
-    with JM_QUERY_SEM:
-        now = time.time()
-        cached = JM_DETAIL_CACHE.get(aid)
-        if cached and now - cached[0] < JM_DETAIL_CACHE_TTL:
-            return cached[1]
-        client = _jm_query_option().new_jm_client()
-        detail = client.get_album_detail(aid)
-        info = {
-            'id': str(aid),
-            'title': detail.name,
-            'authors': list(detail.authors or []),
-            'pages': int(detail.page_count or 0) or None,
-            'tags': list(detail.tags or []),
-        }
-        if len(JM_DETAIL_CACHE) > 500:
-            JM_DETAIL_CACHE.clear()
-        JM_DETAIL_CACHE[aid] = (now, info)
-        return info
+    client = _jm_query_option().new_jm_client()
+    detail = client.get_album_detail(aid)
+    info = {
+        'id': str(aid),
+        'title': detail.name,
+        'authors': list(detail.authors or []),
+        'pages': int(detail.page_count or 0) or None,
+        'tags': list(detail.tags or []),
+    }
+    if len(JM_DETAIL_CACHE) > 500:
+        JM_DETAIL_CACHE.clear()
+    JM_DETAIL_CACHE[aid] = (now, info)
+    return info
 
 
 def _gc_cover_cache(force: bool = False) -> int:
@@ -922,17 +928,16 @@ def _jm_cover_bytes(aid: str) -> bytes | None:
     if tmp.exists() and tmp.stat().st_size > 100:
         tmp.touch()
         return tmp.read_bytes()
-    with JM_QUERY_SEM:
-        if tmp.exists() and tmp.stat().st_size > 100:
-            tmp.touch()
-            return tmp.read_bytes()
-        client = _jm_query_option().new_jm_client()
-        try:
-            client.download_album_cover(aid, str(tmp), size='_3x4')
-            return tmp.read_bytes() if tmp.exists() and tmp.stat().st_size > 100 else None
-        except Exception:
-            tmp.unlink(missing_ok=True)
-            return None
+    if tmp.exists() and tmp.stat().st_size > 100:
+        tmp.touch()
+        return tmp.read_bytes()
+    client = _jm_query_option().new_jm_client()
+    try:
+        client.download_album_cover(aid, str(tmp), size='_3x4')
+        return tmp.read_bytes() if tmp.exists() and tmp.stat().st_size > 100 else None
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        return None
 
 
 def _allowed_cover_host(site: str, host: str) -> bool:
@@ -1115,49 +1120,65 @@ async def kmoe_valid_cookies(acc: dict[str, Any]) -> dict[str, str]:
     raise ValueError('KMoe Cookie 已失效且未保存密码，请在账号管理里重新添加账号（邮箱+密码）')
 
 
-@app.get('/api/quota/{site}')
-async def get_quota(site: str) -> dict[str, Any]:
-    """查询当前启用账号的实时下载额度（只读 profile / my 页面，不消耗额度）。"""
-    if site not in ('zlib', 'kmoe'):
-        raise HTTPException(status_code=400, detail='该站点不支持额度查询')
+async def _query_quota(site: str) -> dict[str, Any]:
+    """实际向站点查询额度（只读 profile / my 页面，不消耗额度）。"""
     acc = accounts.get_active(site, secrets=True)
     if not acc:
         return {'ok': False, 'site': site, 'message': f'尚未启用 {site} 账号，请先在账号管理里添加并启用'}
-    try:
-        if site == 'zlib':
-            from . import zlib_adapter as za
-            tokens = zlib_tokens(acc)
-            payload = await asyncio.to_thread(za.profile, tokens)
-            user = payload.get('user') or {}
-            today = _to_int(user.get('downloads_today'))
-            limit = _to_int(user.get('downloads_limit'))
-            remaining = max(0, limit - today) if limit else None
-            text = (f'今日已下载 {today}/{limit} 本，剩余 {remaining} 本'
-                    if limit else '已登录，但站点未返回额度信息')
-            return {
-                'ok': True, 'site': site, 'text': text,
-                'used': today, 'limit': limit, 'remaining': remaining,
-                'unit': '本',
-            }
-
-        from . import kmoe_adapter as ka
-        cookies = await kmoe_valid_cookies(acc)
-        status = await ka.check_session(cookies)
-        if status is None:
-            return {'ok': False, 'site': site, 'message': '无法获取 KMoe 额度，请稍后重试'}
-        free = float(status.get('quota_free_month') or 0)
-        remaining = float(status.get('quota_remaining') or 0)
-        extra = float(status.get('quota_extra') or 0)
-        text = f'本月额度 {free:g} MB，剩余 {remaining:g} MB'
-        if extra:
-            text += f'（额外额度 {extra:g} MB）'
+    if site == 'zlib':
+        from . import zlib_adapter as za
+        tokens = zlib_tokens(acc)
+        payload = await asyncio.to_thread(za.profile, tokens, 8.0)
+        user = payload.get('user') or {}
+        today = _to_int(user.get('downloads_today'))
+        limit = _to_int(user.get('downloads_limit'))
+        remaining = max(0, limit - today) if limit else None
+        text = (f'今日已下载 {today}/{limit} 本，剩余 {remaining} 本'
+                if limit else '已登录，但站点未返回额度信息')
         return {
             'ok': True, 'site': site, 'text': text,
-            'free_month': free, 'remaining': remaining, 'extra': extra,
-            'unit': 'MB',
+            'used': today, 'limit': limit, 'remaining': remaining,
+            'unit': '本',
         }
+
+    from . import kmoe_adapter as ka
+    cookies = await kmoe_valid_cookies(acc)
+    status = await ka.check_session(cookies)
+    if status is None:
+        return {'ok': False, 'site': site, 'message': '无法获取 KMoe 额度，请稍后重试'}
+    free = float(status.get('quota_free_month') or 0)
+    remaining = float(status.get('quota_remaining') or 0)
+    extra = float(status.get('quota_extra') or 0)
+    text = f'本月额度 {free:g} MB，剩余 {remaining:g} MB'
+    if extra:
+        text += f'（额外额度 {extra:g} MB）'
+    return {
+        'ok': True, 'site': site, 'text': text,
+        'free_month': free, 'remaining': remaining, 'extra': extra,
+        'unit': 'MB',
+    }
+
+
+@app.get('/api/quota/{site}')
+async def get_quota(site: str, refresh: bool = Query(False)) -> dict[str, Any]:
+    """额度查询：内存缓存 + 总超时 + 失败回退旧值，确保任何时候都能快速显示。"""
+    if site not in ('zlib', 'kmoe'):
+        raise HTTPException(status_code=400, detail='该站点不支持额度查询')
+    cached = QUOTA_CACHE.get(site)
+    if not refresh and cached and time.time() - cached[0] < QUOTA_CACHE_TTL:
+        return dict(cached[1], cached=True)
+    try:
+        result = await asyncio.wait_for(_query_quota(site), timeout=QUOTA_TIMEOUT)
+        QUOTA_CACHE[site] = (time.time(), result)
+        return result
     except Exception as exc:
-        return {'ok': False, 'site': site, 'message': f'额度查询失败：{exc}'}
+        if cached:
+            stale = dict(cached[1], cached=True, stale=True)
+            if stale.get('ok'):
+                stale['text'] = str(stale.get('text') or '') + '（刷新失败，暂显示上次额度）'
+            return stale
+        reason = '查询超时' if isinstance(exc, asyncio.TimeoutError) else str(exc)
+        return {'ok': False, 'site': site, 'message': f'额度查询失败：{reason}'}
 
 
 # 旧接口兼容：映射到当前启用的 JM 账号
@@ -1213,10 +1234,9 @@ async def jm_search(req: JmSearchRequest) -> dict[str, Any]:
     page = max(1, int(req.page or 1))
 
     def run() -> dict[str, Any]:
-        with JM_QUERY_SEM:
-            client = _jm_query_option().new_jm_client()
-            sp = client.search(keyword, page=page, main_tag=0, order_by='mr',
-                               time='', category='', sub_category=None)
+        client = _jm_query_option().new_jm_client()
+        sp = client.search(keyword, page=page, main_tag=0, order_by='mr',
+                           time='', category='', sub_category=None)
         items = []
         for aid, info in sp.content:
             category = info.get('category')
@@ -1236,7 +1256,7 @@ async def jm_search(req: JmSearchRequest) -> dict[str, Any]:
             'current_page': page,
         }
 
-    return await asyncio.to_thread(run)
+    return await _run_jm_query(run)
 
 
 @app.get('/api/jm/detail/{album_id}')
@@ -1245,7 +1265,7 @@ async def jm_detail(album_id: str) -> dict[str, Any]:
     if not re.fullmatch(r'\d+', album_id or ''):
         raise HTTPException(status_code=400, detail='非法 JM 车号')
     try:
-        return await asyncio.to_thread(_jm_detail_info, album_id)
+        return await _run_jm_query(_jm_detail_info, album_id)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -1258,7 +1278,7 @@ async def get_cover(site: str, id: str = '', url: str = '') -> Response:
     if site == 'jm':
         if not re.fullmatch(r'\d+', id or ''):
             raise HTTPException(status_code=400, detail='非法 JM 车号')
-        data = await asyncio.to_thread(_jm_cover_bytes, id)
+        data = await _run_jm_query(_jm_cover_bytes, id)
         if not data:
             raise HTTPException(status_code=404, detail='封面获取失败')
         return Response(data, media_type='image/jpeg',
