@@ -457,7 +457,7 @@ def _jm_comicinfo(series: str, title: str, writer: str, number: int) -> bytes:
 
 def _safe_name(value: str) -> str:
     """清洗文件名/目录名中的路径非法字符。"""
-    return re.sub(r'[\\/:*?"<>|]+', '_', str(value)).strip() or 'unnamed'
+    return re.sub(r'[\\/:*?"<>|\r\n\t]+', '_', str(value)).strip() or 'unnamed'
 
 
 JM_IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.gif')
@@ -477,14 +477,9 @@ def _collect_images(root: Path) -> list[Path]:
     return sorted(files, key=sort_key)
 
 
-def _jm_chapter_dir(title: str, idx: int) -> str:
-    """CBZ 内部话目录名：简短、有序、无长标题。"""
-    clean = re.sub(r'[\\/:*?"<>|\r\n\t]+', ' ', str(title or '')).strip()
-    clean = re.sub(r'\[[^\]]{0,40}\]', ' ', clean)  # 去掉汉化组等方括号标注
-    clean = re.sub(r'\s+', ' ', clean).strip()
-    if len(clean) > 16:
-        clean = clean[:16].rstrip()
-    return f'{idx:03d}' + (f'_{clean}' if clean else '')
+def _jm_chapter_dir(idx: int) -> str:
+    """CBZ 内部话目录名：纯数字话数，如 001 / 002。"""
+    return f'{idx:03d}'
 
 
 def _common_prefix(values: list[str]) -> str:
@@ -502,14 +497,17 @@ def _common_prefix(values: list[str]) -> str:
 
 
 def _write_jm_cbz(dest: Path, entries: list[dict[str, Any]], series: str,
-                  title: str, writer: str, number: int, subfolders: bool) -> None:
-    """把已下载的图片按短名写入 CBZ，并附一份 ComicInfo.xml。"""
+                  title: str, writer: str, number: int) -> None:
+    """把已下载的图片按话数目录写入 CBZ，并附一份 ComicInfo.xml。
+
+    单话也按一话处理，始终建立数字话目录（如 001），保持结构统一。
+    """
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix('.cbz.tmp')
     try:
         with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as out:
             for idx, item in enumerate(entries, 1):
-                folder = (_jm_chapter_dir(item['title'], idx) + '/') if subfolders else ''
+                folder = _jm_chapter_dir(idx) + '/'
                 for page_no, img in enumerate(item['images'], 1):
                     arcname = f'{folder}{page_no:05d}{img.suffix.lower()}'
                     out.write(img, arcname)
@@ -523,8 +521,8 @@ def _pack_jm_downloads(root: Path, details: dict[str, dict[str, Any]],
                        order: list[str], out_root: Path, granular: str) -> None:
     """把本次 JM 任务下载的图片打包成 CBZ。
 
-    granular == 'album': 所有话合并为一个 CBZ，内部按话建简短名子目录；
-    granular == 'chapter': 每话单独一个 CBZ，内部扁平短名。
+    输出：作者 / [JM号] 作品名-作者 / 作品名.cbz（或 作品名-Number.cbz）
+    CBZ 内：001/00001.jpg ... + ComicInfo.xml（单话也建 001 目录）。
     """
     from collections import Counter
     entries = []
@@ -537,29 +535,37 @@ def _pack_jm_downloads(root: Path, details: dict[str, dict[str, Any]],
     if not entries:
         raise ValueError('没有下载到可打包的图片')
 
+    def writers_of(items: list[dict[str, Any]]) -> str:
+        writers = Counter()
+        for e in items:
+            author = str((details.get(e['key']) or {}).get('writer') or '').strip()
+            if author:
+                writers[author] += 1
+        return writers.most_common(1)[0][0] if writers else ''
+
+    def target_dir(items: list[dict[str, Any]], work_series: str, first_id: str):
+        w = writers_of(items)
+        folder = f'[JM{first_id}] {work_series}-{w}' if w else f'[JM{first_id}] {work_series}'
+        author_dir = _safe_name(w) if w else '未知作者'
+        return out_root / author_dir / _safe_name(folder), w
+
     works = Counter()
-    writers = Counter()
     for e in entries:
-        info = details.get(e['key']) or {}
-        for w in (info.get('works') or []):
+        for w in ((details.get(e['key']) or {}).get('works') or []):
             if w:
                 works[str(w).strip()] += 1
-        author = str(info.get('writer') or '').strip()
-        if author:
-            writers[author] += 1
     titles = [e['title'] for e in entries]
     series = (works.most_common(1)[0][0] if works else '') or _common_prefix(titles) or titles[0][:40]
-    writer = writers.most_common(1)[0][0] if writers else ''
+    writer = writers_of(entries)
     first_id = order[0].split('_', 1)[-1]
-    folder = f'[JM{first_id}] {series}-{writer}' if writer else f'[JM{first_id}] {series}'
-    dest_dir = out_root / _safe_name(folder)
+    dest_dir, _ = target_dir(entries, series, first_id)
 
     if granular == 'chapter':
         for idx, e in enumerate(entries, 1):
             info = details.get(e['key']) or {}
             number = int(info.get('index') or idx)
             dest = dest_dir / f'{_safe_name(series)}-{number}.cbz'
-            _write_jm_cbz(dest, [e], series, e['title'], writer, number, False)
+            _write_jm_cbz(dest, [e], series, e['title'], writer, number)
             job_log(f'打包完成：{dest.relative_to(out_root)}（{len(e["images"])} 页）')
     else:
         # 按作品标签分组，避免一次选中不同作品时被混进同一个 CBZ
@@ -570,11 +576,9 @@ def _pack_jm_downloads(root: Path, details: dict[str, dict[str, Any]],
             groups.setdefault(ws[0] if ws else series, []).append(e)
         for group_series, items in groups.items():
             first_id = items[0]['key'].split('_', 1)[-1]
-            g_folder = (f'[JM{first_id}] {group_series}-{writer}' if writer
-                        else f'[JM{first_id}] {group_series}')
-            g_dir = out_root / _safe_name(g_folder)
+            g_dir, g_writer = target_dir(items, group_series, first_id)
             dest = g_dir / f'{_safe_name(group_series)}.cbz'
-            _write_jm_cbz(dest, items, group_series, items[0]['title'], writer, 1, True)
+            _write_jm_cbz(dest, items, group_series, items[0]['title'], g_writer, 1)
             total = sum(len(x['images']) for x in items)
             job_log(f'打包完成：{dest.relative_to(out_root)}（{len(items)} 话 / 共 {total} 页）')
 
