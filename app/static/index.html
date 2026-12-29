@@ -227,7 +227,7 @@ details.card > summary { cursor: pointer; font-weight: 600; font-size: 15px; }
     <div id="jmPanel" class="hidden">
       <div class="row">
         <div><label for="jmQuery">简单搜索（标题 / 作者 / 标签 / 车号）</label><input id="jmQuery" placeholder="例如：黄金神威 或 车号"></div>
-        <div><label for="jmSearchPage">搜索页页码（每页约 16 条）</label><input id="jmSearchPage" type="number" min="1" value="1" style="max-width:90px"></div>
+        <div><label for="jmSearchPage">搜索页页码（每页 16 条）</label><input id="jmSearchPage" type="number" min="1" value="1" style="max-width:90px"></div>
       </div>
       <button id="jmSearchBtn" class="small secondary">搜索漫画</button>
       <div id="jmResults" class="hidden" style="margin-top:10px">
@@ -282,6 +282,7 @@ let kmoeDetail = null, zlibBooks = [], listAccountsCache = [], kmoeQuota = null;
 let kmoeSearchState = {keyword:'', page:1, totalPages:1};
 let jmSearchState = {keyword:'', page:1, totalPages:1};
 let jmSelected = new Set(), jmDetailCache = {}, jmObserver = null, jmAbort = null;
+let jmCoverObserver = null, jmCoverAbort = null;
 
 function siteLabel(site) {
   return {jm:'JM', kmoe:'KMoe', zlib:'Z-Library'}[site] || site || 'JM';
@@ -329,7 +330,7 @@ document.querySelectorAll('.tabs .tab').forEach(tab => tab.addEventListener('cli
   $('jobSiteTag').textContent = siteLabel(currentSite);
   $('historySiteTag').textContent = siteLabel(currentSite);
   if (currentSite !== 'jm') cancelJmLazyPages();
-  else if (prevSite !== 'jm' && $('jmItems').children.length) setupJmLazyPages();
+  else if (prevSite !== 'jm' && $('jmItems').children.length) { setupJmLazyCovers(); setupJmLazyPages(); }
   if (currentSite === 'kmoe' || currentSite === 'zlib') loadQuota(currentSite);
   loadJobs();
   loadFiles();
@@ -490,12 +491,13 @@ function coverUrl(site, item) {
   if (!raw) return '';
   return `/api/cover?site=${site}&url=${encodeURIComponent(raw)}`;
 }
-function coverImgHtml(src, label, pages, extraAttrs) {
+function coverImgHtml(src, label, pages, extraAttrs, defer) {
   const badge = pages > 0
     ? `<span class="cover-pages">${pages} 页</span>`
     : (extraAttrs || '');
+  const attr = defer ? 'data-src' : 'src';
   const img = src
-    ? `<img src="${esc(src)}" alt="${esc(label)}" loading="lazy" onerror="this.parentElement.classList.add('no-cover');this.remove()">`
+    ? `<img ${attr}="${esc(src)}" alt="${esc(label)}" loading="lazy" onerror="this.parentElement.classList.add('no-cover');this.remove()">`
     : '';
   return `<div class="cover-img">${img}<span class="cover-empty">无封面</span>${badge}</div>`;
 }
@@ -507,7 +509,46 @@ function jmNextPage() { if (jmSearchState.page < jmSearchState.totalPages) runJm
 function cancelJmLazyPages() {
   if (jmAbort) { jmAbort.abort(); jmAbort = null; }
   if (jmObserver) { jmObserver.disconnect(); jmObserver = null; }
+  if (jmCoverAbort) { jmCoverAbort.abort(); jmCoverAbort = null; }
+  if (jmCoverObserver) { jmCoverObserver.disconnect(); jmCoverObserver = null; }
   Object.keys(jmDetailCache).forEach(k => { if (jmDetailCache[k] === 'loading') delete jmDetailCache[k]; });
+}
+/* 封面受控并发加载：最多 2 个并发，避免一次性把浏览器与后端连接打满 */
+function setupJmLazyCovers() {
+  if (jmCoverObserver) jmCoverObserver.disconnect();
+  jmCoverAbort = new AbortController();
+  const queue = [];
+  let active = 0;
+  const pump = () => {
+    if (!jmCoverAbort) return;
+    while (queue.length && active < 2) {
+      const img = queue.shift();
+      const url = img && img.dataset.src;
+      if (!url) continue;
+      delete img.dataset.src;
+      active++;
+      const probe = new Image();
+      const done = () => {
+        if (probe.naturalWidth > 0) img.src = url;
+        else img.parentElement.classList.add('no-cover');
+        active--;
+        pump();
+      };
+      probe.onload = done;
+      probe.onerror = done;
+      probe.src = url;
+    }
+  };
+  jmCoverObserver = new IntersectionObserver(entries => {
+    for (const e of entries) {
+      if (e.isIntersecting) {
+        queue.push(e.target);
+        jmCoverObserver.unobserve(e.target);
+      }
+    }
+    pump();
+  }, {rootMargin: '200px'});
+  document.querySelectorAll('#jmItems img[data-src]').forEach(el => jmCoverObserver.observe(el));
 }
 async function loadJmPages(aid) {
   if (jmDetailCache[aid]) return jmDetailCache[aid];
@@ -526,13 +567,15 @@ async function loadJmPages(aid) {
   }
 }
 function setupJmLazyPages() {
-  cancelJmLazyPages();
+  if (jmAbort) { jmAbort.abort(); jmAbort = null; }
+  if (jmObserver) { jmObserver.disconnect(); jmObserver = null; }
+  Object.keys(jmDetailCache).forEach(k => { if (jmDetailCache[k] === 'loading') delete jmDetailCache[k]; });
   jmAbort = new AbortController();
   const queue = [];
   let active = 0;
   const pump = () => {
     if (!jmAbort) return;
-    while (queue.length && active < 2) {
+    while (queue.length && active < 1) {
       const aid = queue.shift();
       if (jmDetailCache[aid]) continue;
       active++;
@@ -577,7 +620,7 @@ async function runJmSearch(page) {
     if (!r.ok) throw new Error(d.detail || '搜索失败');
     const items = d.results || [];
     jmSearchState.totalPages = d.total_pages || 1;
-    $('jmResultTitle').textContent = `找到 ${d.total} 项 · 第 ${d.current_page}/${d.total_pages} 页 · 点击封面可选车号（可多选）`;
+    $('jmResultTitle').textContent = `找到 ${d.total} 项 · 第 ${d.current_page}/${d.total_pages} 页（每页 ${d.page_size || 16} 条）· 点击封面可选车号（可多选）`;
     if (!items.length) {
       $('jmItems').innerHTML = '<div class="hint">没有找到结果，试试更短的关键词或直接输入车号。</div>';
     } else {
@@ -586,10 +629,11 @@ async function runJmSearch(page) {
         const title = esc(b.title);
         const meta = [b.author, b.category].filter(Boolean).map(esc).join(' · ');
         return `<div class="cover-card ${jmSelected.has(b.id) ? 'selected' : ''}" data-jm-id="${aid}" onclick="toggleJmCard('${aid}')">
-          ${coverImgHtml(coverUrl('jm', b), title, 0, `<span class="cover-pages hidden" data-pages-for="${aid}"></span>`)}
+          ${coverImgHtml(coverUrl('jm', b), title, 0, `<span class="cover-pages hidden" data-pages-for="${aid}"></span>`, true)}
           <div class="cover-info"><div class="cover-title" title="${title}">${title}</div>
           <div class="cover-meta">JM${aid}${meta ? ' · ' + meta : ''}</div></div></div>`;
       }).join('');
+      setupJmLazyCovers();
       setupJmLazyPages();
     }
     $('jmPager').style.display = jmSearchState.totalPages > 1 ? 'flex' : 'none';

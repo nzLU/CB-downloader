@@ -849,6 +849,11 @@ threading.Thread(target=idle_gc_loop, name='idle-gc', daemon=True).start()
 # 绝不与额度查询等接口共用 asyncio 默认线程池，避免 JM 站点慢时拖垮整个服务。
 JM_QUERY_EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix='jmquery')
 JM_QUERY_ASYNC_SEM = asyncio.Semaphore(3)
+# JM 服务端一次可返回最多 80 条，本地按 16 条分页，避免前端一次渲染过多卡片发请求风暴
+JM_SEARCH_PAGE_SIZE = 16
+JM_SEARCH_SERVER_SIZE = 80
+JM_SEARCH_CACHE: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+JM_SEARCH_CACHE_TTL = 300
 QUOTA_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 QUOTA_CACHE_TTL = 120  # 秒；切换标签先给缓存值，点「刷新额度」强制回源
 QUOTA_TIMEOUT = 15     # 秒；单次额度查询总超时
@@ -863,9 +868,9 @@ async def _run_jm_query(fn, *args):
 def _jm_query_option() -> Any:
     """搜索/封面/详情用的轻量 option，不改动下载任务的共享登录态。"""
     option = load_jmcomic().JmOption.default()
-    option.client.retry_times = 2
+    option.client.retry_times = 1
     meta = option.client.postman.src_dict.setdefault('meta_data', {})
-    meta['timeout'] = 12  # 单次请求超时，避免站点慢时长期占住线程
+    meta['timeout'] = 8  # 单次请求超时，避免站点慢时长期占住线程
     apply_auth(option)
     return option
 
@@ -925,9 +930,6 @@ def _gc_cover_cache(force: bool = False) -> int:
 def _jm_cover_bytes(aid: str) -> bytes | None:
     """下载 JM 缩略封面（_3x4）并缓存到隐藏目录，不进入成品/历史扫描。"""
     tmp = COVER_CACHE_DIR / f'jm_{aid}.jpg'
-    if tmp.exists() and tmp.stat().st_size > 100:
-        tmp.touch()
-        return tmp.read_bytes()
     if tmp.exists() and tmp.stat().st_size > 100:
         tmp.touch()
         return tmp.read_bytes()
@@ -1234,26 +1236,41 @@ async def jm_search(req: JmSearchRequest) -> dict[str, Any]:
     page = max(1, int(req.page or 1))
 
     def run() -> dict[str, Any]:
-        client = _jm_query_option().new_jm_client()
-        sp = client.search(keyword, page=page, main_tag=0, order_by='mr',
-                           time='', category='', sub_category=None)
-        items = []
-        for aid, info in sp.content:
-            category = info.get('category')
-            items.append({
-                'id': str(aid),
-                'title': str(info.get('name') or ''),
-                'author': str(info.get('author') or ''),
-                'category': (category.get('title') or '') if isinstance(category, dict) else '',
-                'tags': list(info.get('tags') or []),
-                'pages': None,  # 搜索列表不返回页数，前端按卡片懒加载 /api/jm/detail
-                'cover': f'/api/cover?site=jm&id={aid}',
-            })
+        # JM 服务端每页最多 80 条，本地按 16 条切片分页，控制前端卡片与请求数量
+        server_page = ((page - 1) * JM_SEARCH_PAGE_SIZE) // JM_SEARCH_SERVER_SIZE + 1
+        cache_key = (keyword, server_page)
+        cached = JM_SEARCH_CACHE.get(cache_key)
+        if cached and time.time() - cached[0] < JM_SEARCH_CACHE_TTL:
+            sp_total, all_items = cached[1]
+        else:
+            client = _jm_query_option().new_jm_client()
+            sp = client.search(keyword, page=server_page, main_tag=0, order_by='mr',
+                               time='', category='', sub_category=None)
+            sp_total = int(sp.total or 0)
+            all_items = []
+            for aid, info in sp.content:
+                category = info.get('category')
+                all_items.append({
+                    'id': str(aid),
+                    'title': str(info.get('name') or ''),
+                    'author': str(info.get('author') or ''),
+                    'category': (category.get('title') or '') if isinstance(category, dict) else '',
+                    'tags': list(info.get('tags') or []),
+                    'pages': None,  # 搜索列表不返回页数，前端按卡片懒加载 /api/jm/detail
+                    'cover': f'/api/cover?site=jm&id={aid}',
+                })
+            if len(JM_SEARCH_CACHE) > 60:
+                JM_SEARCH_CACHE.clear()
+            JM_SEARCH_CACHE[cache_key] = (time.time(), (sp_total, all_items))
+
+        offset = ((page - 1) * JM_SEARCH_PAGE_SIZE) % JM_SEARCH_SERVER_SIZE
+        items = all_items[offset:offset + JM_SEARCH_PAGE_SIZE]
         return {
             'results': items,
-            'total': int(sp.total or 0),
-            'total_pages': max(1, int(sp.page_count or 1)),
+            'total': sp_total,
+            'total_pages': max(1, (sp_total + JM_SEARCH_PAGE_SIZE - 1) // JM_SEARCH_PAGE_SIZE),
             'current_page': page,
+            'page_size': JM_SEARCH_PAGE_SIZE,
         }
 
     return await _run_jm_query(run)
