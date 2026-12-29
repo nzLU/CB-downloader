@@ -30,6 +30,7 @@ def _kmoe() -> Any:
     import kmoe.download
     import kmoe.models
     import kmoe.parser
+    import kmoe.search
     return kmoe
 
 
