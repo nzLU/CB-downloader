@@ -281,7 +281,7 @@ let pollTimer = null, currentJobId = null, currentSite = 'kmoe';
 let kmoeDetail = null, zlibBooks = [], listAccountsCache = [], kmoeQuota = null;
 let kmoeSearchState = {keyword:'', page:1, totalPages:1};
 let jmSearchState = {keyword:'', page:1, totalPages:1};
-let jmSelected = new Set(), jmDetailCache = {}, jmObserver = null;
+let jmSelected = new Set(), jmDetailCache = {}, jmObserver = null, jmAbort = null;
 
 function siteLabel(site) {
   return {jm:'JM', kmoe:'KMoe', zlib:'Z-Library'}[site] || site || 'JM';
@@ -320,6 +320,7 @@ function toggleCbz() { $('cbzOptions').classList.toggle('hidden', $('format').va
 $('format').addEventListener('change', toggleCbz); toggleCbz();
 
 document.querySelectorAll('.tabs .tab').forEach(tab => tab.addEventListener('click', () => {
+  const prevSite = currentSite;
   currentSite = tab.dataset.site;
   document.querySelectorAll('.tabs .tab').forEach(t => t.classList.toggle('active', t === tab));
   $('kmoePanel').classList.toggle('hidden', currentSite !== 'kmoe');
@@ -327,6 +328,8 @@ document.querySelectorAll('.tabs .tab').forEach(tab => tab.addEventListener('cli
   $('jmPanel').classList.toggle('hidden', currentSite !== 'jm');
   $('jobSiteTag').textContent = siteLabel(currentSite);
   $('historySiteTag').textContent = siteLabel(currentSite);
+  if (currentSite !== 'jm') cancelJmLazyPages();
+  else if (prevSite !== 'jm' && $('jmItems').children.length) setupJmLazyPages();
   if (currentSite === 'kmoe' || currentSite === 'zlib') loadQuota(currentSite);
   loadJobs();
   loadFiles();
@@ -494,23 +497,35 @@ function coverImgHtml(src, label, pages, extraAttrs) {
 function jmPrevPage() { if (jmSearchState.page > 1) runJmSearch(jmSearchState.page - 1); }
 function jmNextPage() { if (jmSearchState.page < jmSearchState.totalPages) runJmSearch(jmSearchState.page + 1); }
 
+function cancelJmLazyPages() {
+  if (jmAbort) { jmAbort.abort(); jmAbort = null; }
+  if (jmObserver) { jmObserver.disconnect(); jmObserver = null; }
+  Object.keys(jmDetailCache).forEach(k => { if (jmDetailCache[k] === 'loading') delete jmDetailCache[k]; });
+}
 async function loadJmPages(aid) {
   if (jmDetailCache[aid]) return jmDetailCache[aid];
   jmDetailCache[aid] = 'loading';
   try {
-    const d = await (await fetch('/api/jm/detail/' + encodeURIComponent(aid))).json();
+    const r = await fetch('/api/jm/detail/' + encodeURIComponent(aid),
+      {signal: jmAbort ? jmAbort.signal : undefined});
+    const d = await r.json();
     const pages = Number(d.pages) || 0;
     jmDetailCache[aid] = pages || 0;
     const badge = document.querySelector(`[data-pages-for="${aid}"]`);
     if (badge && pages > 0) { badge.textContent = pages + ' 页'; badge.classList.remove('hidden'); }
-  } catch (e) { jmDetailCache[aid] = 0; }
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    jmDetailCache[aid] = 0;
+  }
 }
 function setupJmLazyPages() {
-  if (jmObserver) jmObserver.disconnect();
+  cancelJmLazyPages();
+  jmAbort = new AbortController();
   const queue = [];
   let active = 0;
   const pump = () => {
-    while (queue.length && active < 4) {
+    if (!jmAbort) return;
+    while (queue.length && active < 2) {
       const aid = queue.shift();
       if (jmDetailCache[aid]) continue;
       active++;

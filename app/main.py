@@ -845,9 +845,16 @@ threading.Thread(target=idle_gc_loop, name='idle-gc', daemon=True).start()
 
 # ---- 搜索与封面代理 ---------------------------------------------------------
 
+# JM 搜索/详情/封面属于轻量查询，限制并发避免打满线程池、拖垮额度等其他接口
+JM_QUERY_SEM = threading.Semaphore(3)
+
+
 def _jm_query_option() -> Any:
     """搜索/封面/详情用的轻量 option，不改动下载任务的共享登录态。"""
     option = load_jmcomic().JmOption.default()
+    option.client.retry_times = 2
+    meta = option.client.postman.src_dict.setdefault('meta_data', {})
+    meta['timeout'] = 12  # 单次请求超时，避免站点慢时长期占住线程
     apply_auth(option)
     return option
 
@@ -858,19 +865,24 @@ def _jm_detail_info(aid: str) -> dict[str, Any]:
     cached = JM_DETAIL_CACHE.get(aid)
     if cached and now - cached[0] < JM_DETAIL_CACHE_TTL:
         return cached[1]
-    client = _jm_query_option().new_jm_client()
-    detail = client.get_album_detail(aid)
-    info = {
-        'id': str(aid),
-        'title': detail.name,
-        'authors': list(detail.authors or []),
-        'pages': int(detail.page_count or 0) or None,
-        'tags': list(detail.tags or []),
-    }
-    if len(JM_DETAIL_CACHE) > 500:
-        JM_DETAIL_CACHE.clear()
-    JM_DETAIL_CACHE[aid] = (now, info)
-    return info
+    with JM_QUERY_SEM:
+        now = time.time()
+        cached = JM_DETAIL_CACHE.get(aid)
+        if cached and now - cached[0] < JM_DETAIL_CACHE_TTL:
+            return cached[1]
+        client = _jm_query_option().new_jm_client()
+        detail = client.get_album_detail(aid)
+        info = {
+            'id': str(aid),
+            'title': detail.name,
+            'authors': list(detail.authors or []),
+            'pages': int(detail.page_count or 0) or None,
+            'tags': list(detail.tags or []),
+        }
+        if len(JM_DETAIL_CACHE) > 500:
+            JM_DETAIL_CACHE.clear()
+        JM_DETAIL_CACHE[aid] = (now, info)
+        return info
 
 
 def _gc_cover_cache(force: bool = False) -> int:
@@ -910,13 +922,17 @@ def _jm_cover_bytes(aid: str) -> bytes | None:
     if tmp.exists() and tmp.stat().st_size > 100:
         tmp.touch()
         return tmp.read_bytes()
-    client = _jm_query_option().new_jm_client()
-    try:
-        client.download_album_cover(aid, str(tmp), size='_3x4')
-        return tmp.read_bytes() if tmp.exists() and tmp.stat().st_size > 100 else None
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        return None
+    with JM_QUERY_SEM:
+        if tmp.exists() and tmp.stat().st_size > 100:
+            tmp.touch()
+            return tmp.read_bytes()
+        client = _jm_query_option().new_jm_client()
+        try:
+            client.download_album_cover(aid, str(tmp), size='_3x4')
+            return tmp.read_bytes() if tmp.exists() and tmp.stat().st_size > 100 else None
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            return None
 
 
 def _allowed_cover_host(site: str, host: str) -> bool:
@@ -1197,9 +1213,10 @@ async def jm_search(req: JmSearchRequest) -> dict[str, Any]:
     page = max(1, int(req.page or 1))
 
     def run() -> dict[str, Any]:
-        client = _jm_query_option().new_jm_client()
-        sp = client.search(keyword, page=page, main_tag=0, order_by='mr',
-                           time='', category='', sub_category=None)
+        with JM_QUERY_SEM:
+            client = _jm_query_option().new_jm_client()
+            sp = client.search(keyword, page=page, main_tag=0, order_by='mr',
+                               time='', category='', sub_category=None)
         items = []
         for aid, info in sp.content:
             category = info.get('category')

@@ -21,7 +21,7 @@ from pathlib import Path
 LISTEN_PORT = int(os.getenv('WEB_PORT', '8000'))
 BACKEND_PORT = int(os.getenv('BACKEND_PORT', '8001'))
 IDLE_MINUTES = float(os.getenv('IDLE_TIMEOUT_MINUTES', '5'))
-START_TIMEOUT = float(os.getenv('BACKEND_START_TIMEOUT', '25'))
+START_TIMEOUT = float(os.getenv('BACKEND_START_TIMEOUT', '40'))
 CHECK_INTERVAL = max(0.5, float(os.getenv('IDLE_CHECK_SECONDS', '10')))
 
 HOP_BY_HOP = {
@@ -127,8 +127,21 @@ class Backend:
             trim_memory()
 
     def monitor(self) -> None:
+        last_restart = 0.0
         while True:
             time.sleep(CHECK_INTERVAL)
+            # 后端意外退出时主动自愈重启，避免用户下次访问看到白屏
+            if self.proc is not None and self.proc.poll() is not None:
+                if time.monotonic() - last_restart >= 30:
+                    last_restart = time.monotonic()
+                    self.proc = None
+                    trim_memory()
+                    try:
+                        self.ensure()
+                    except Exception as exc:
+                        print(f'[supervisor] 后端重启失败：{exc}', flush=True)
+                        self.proc = None
+                continue
             if IDLE_MINUTES <= 0 or self.proc is None:
                 continue
             if time.monotonic() - self.last_activity < IDLE_MINUTES * 60:
