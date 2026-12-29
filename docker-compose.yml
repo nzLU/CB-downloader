@@ -23,6 +23,8 @@ services:
       ZLIB_DOMAIN: ${ZLIB_DOMAIN:-}
       # 空闲多少分钟后停掉后端（仅留 ~20MB 守护进程）；0 = 不休眠
       IDLE_TIMEOUT_MINUTES: ${IDLE_TIMEOUT_MINUTES:-5}
+      # 封面缓存保留天数（超过此天数未访问的封面自动清理）
+      COVER_CACHE_TTL_DAYS: ${COVER_CACHE_TTL_DAYS:-30}
       JM_OUTPUT_DIR: /data/jm
       KMOE_OUTPUT_DIR: /data/kmoe
       ZLIB_OUTPUT_DIR: /data/zlib

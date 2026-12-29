@@ -46,6 +46,11 @@ IMAGES_DIR = _env_dir('JM_IMAGES_DIR', DOWNLOAD_ROOT / 'images')
 WORK_DIR = _env_dir('JM_WORK_DIR', DOWNLOAD_ROOT / 'work')
 STATIC_DIR = Path(__file__).resolve().parent / 'static'
 COVER_CACHE_DIR = DOWNLOAD_ROOT / '.cover_cache'
+COVER_CACHE_TTL_DAYS = max(1, int(os.getenv('COVER_CACHE_TTL_DAYS', '30')))
+COVER_CACHE_GC_INTERVAL = 3600  # 最多每小时扫描一次缓存目录
+_cover_gc_lock = threading.Lock()
+_cover_gc_last = 0.0
+cover_log = logging.getLogger('cb-downloader.cover')
 IDLE_GC_SECONDS = max(5, int(os.getenv('IDLE_GC_SECONDS', '30')))
 
 for _dir in (*OUTPUT_DIRS.values(), IMAGES_DIR, WORK_DIR, COVER_CACHE_DIR):
@@ -868,10 +873,42 @@ def _jm_detail_info(aid: str) -> dict[str, Any]:
     return info
 
 
+def _gc_cover_cache(force: bool = False) -> int:
+    """清理超过 COVER_CACHE_TTL_DAYS 天未访问的封面缓存，返回删除文件数。"""
+    global _cover_gc_last
+    now = time.time()
+    if not force and now - _cover_gc_last < COVER_CACHE_GC_INTERVAL:
+        return 0
+    with _cover_gc_lock:
+        if not force and now - _cover_gc_last < COVER_CACHE_GC_INTERVAL:
+            return 0
+        _cover_gc_last = now
+        cutoff = now - COVER_CACHE_TTL_DAYS * 86400
+        removed = 0
+        try:
+            for entry in COVER_CACHE_DIR.iterdir():
+                if not entry.is_file():
+                    continue
+                try:
+                    if entry.stat().st_mtime < cutoff:
+                        entry.unlink(missing_ok=True)
+                        removed += 1
+                except OSError:
+                    continue
+        except OSError as exc:
+            cover_log.warning('封面缓存清理失败：%s', exc)
+            return 0
+        if removed:
+            cover_log.info('封面缓存清理：删除 %d 个超过 %d 天未访问的文件',
+                           removed, COVER_CACHE_TTL_DAYS)
+        return removed
+
+
 def _jm_cover_bytes(aid: str) -> bytes | None:
     """下载 JM 缩略封面（_3x4）并缓存到隐藏目录，不进入成品/历史扫描。"""
     tmp = COVER_CACHE_DIR / f'jm_{aid}.jpg'
     if tmp.exists() and tmp.stat().st_size > 100:
+        tmp.touch()
         return tmp.read_bytes()
     client = _jm_query_option().new_jm_client()
     try:
@@ -927,6 +964,7 @@ def _remote_cover_bytes(site: str, url: str) -> tuple[bytes, str]:
     key = hashlib.sha256(safe_url.encode('utf-8')).hexdigest()[:24]
     cache = COVER_CACHE_DIR / f'{site}_{key}.img'
     if cache.exists() and cache.stat().st_size > 100:
+        cache.touch()
         return cache.read_bytes(), 'image/jpeg'
     import httpx
     with httpx.Client(
@@ -1199,6 +1237,7 @@ async def jm_detail(album_id: str) -> dict[str, Any]:
 @app.get('/api/cover')
 async def get_cover(site: str, id: str = '', url: str = '') -> Response:
     site = (site or '').lower()
+    await asyncio.to_thread(_gc_cover_cache)
     if site == 'jm':
         if not re.fullmatch(r'\d+', id or ''):
             raise HTTPException(status_code=400, detail='非法 JM 车号')
