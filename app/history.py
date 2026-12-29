@@ -72,10 +72,17 @@ def delete(record_id: str) -> bool:
         return True
 
 
-def clear() -> int:
-    """清空记录，返回清空前条数。"""
+def clear(site: str | None = None) -> int:
+    """清空记录；传 site 时只清空该站点，返回删除条数。"""
     with _lock:
         data = _load()
-        count = len(data['records'])
-        _save(_empty())
+        records = data['records']
+        if site:
+            kept = [r for r in records if r.get('site') != site]
+            count = len(records) - len(kept)
+            data['records'] = kept
+        else:
+            count = len(records)
+            data['records'] = []
+        _save(data)
         return count

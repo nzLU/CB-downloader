@@ -281,6 +281,20 @@ def _as_str(value: Any) -> str | None:
     return text or None
 
 
+def _pages(raw: dict[str, Any]) -> int | None:
+    """站点返回页数时带出来，没有就留空，前端不显示页数角标。"""
+    for key in ('pages', 'page_count', 'pageCount'):
+        value = raw.get(key)
+        if value is None or value == '':
+            continue
+        try:
+            number = int(value)
+            return number if number > 0 else None
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
 def _book(raw: dict[str, Any]) -> dict[str, Any]:
     authors = raw.get('authors') or raw.get('author') or []
     if isinstance(authors, str):
@@ -301,6 +315,9 @@ def _book(raw: dict[str, Any]) -> dict[str, Any]:
     hash_id = _as_str(raw.get('hash') or raw.get('hash_id'))
     extension = _as_str(raw.get('extension') or raw.get('format'))
     ref = f'{ident}/{hash_id}' if ident and hash_id else (ident or hash_id or '')
+    cover = _as_str(raw.get('cover') or raw.get('cover_url') or raw.get('image'))
+    if cover and not re.match(r'^https?://', cover, re.IGNORECASE):
+        cover = f'https://{CONTENT_DOMAIN}/{cover.lstrip("/")}' if not cover.startswith('//') else 'https:' + cover
     return {
         'id': ident,
         'hash': hash_id,
@@ -314,6 +331,8 @@ def _book(raw: dict[str, Any]) -> dict[str, Any]:
         'isbn': _as_str(raw.get('isbn')),
         'extension': extension.lower().lstrip('.') if extension else None,
         'filesize': _as_str(raw.get('filesizeString') or raw.get('filesize') or raw.get('size')),
+        'cover': cover,
+        'pages': _pages(raw),
         'url': _as_str(raw.get('url')) or f'https://{CONTENT_DOMAIN}/book/{ref}',
     }
 

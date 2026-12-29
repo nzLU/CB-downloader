@@ -43,6 +43,20 @@ def parse_book_ref(text: str) -> str:
     return match.group(1) if match else raw
 
 
+def _abs_url(url: str, domain: str) -> str:
+    """KMoe 返回的封面可能是相对路径，统一成 https 绝对地址供封面代理使用。"""
+    url = (url or '').strip()
+    if not url:
+        return ''
+    if url.startswith('//'):
+        return 'https:' + url
+    if url.startswith('/'):
+        return f'https://{domain}{url}'
+    if not re.match(r'^https?://', url, re.IGNORECASE):
+        return f'https://{domain}/{url}'
+    return url
+
+
 def make_client(cookies: dict[str, str] | None = None, preferred_mirror: str | None = None) -> Any:
     kmoe = _kmoe()
     from dataclasses import replace
@@ -100,23 +114,25 @@ async def search(cookies: dict[str, str], keyword: str, page: int = 1,
     client = make_client(cookies, preferred_mirror)
     try:
         response = await kmoe.search.search(client, keyword, page=page, language=language)
+        domain = getattr(client, 'active_mirror', '') or kmoe.constants.MIRROR_DOMAINS[0]
         results = []
         for item in response.results:
             results.append({
                 'comic_id': item.comic_id,
                 'title': item.title,
                 'authors': list(item.authors or []),
-                'cover_url': item.cover_url,
+                'cover_url': _abs_url(item.cover_url, domain),
                 'language': item.language or '',
                 'status': item.status or '',
                 'last_update': item.last_update or '',
                 'score': item.score,
+                'pages': None,
             })
         return {
             'results': results,
             'total_pages': response.total_pages,
             'current_page': response.current_page,
-            'active_mirror': getattr(client, 'active_mirror', ''),
+            'active_mirror': domain,
         }
     finally:
         await client.close()
@@ -215,13 +231,14 @@ async def get_detail(cookies: dict[str, str], book_ref: str,
                     for v in kmoe.parser.parse_volume_data(vol_response.text)
                 ]
 
+        domain = getattr(client, 'active_mirror', '') or kmoe.constants.MIRROR_DOMAINS[0]
         return {
             'comic_id': comic_id,
             'book_id': str(meta.book_id),
             'title': meta.title,
             'authors': list(meta.authors or []),
-            'cover_url': meta.cover_url,
-            'active_mirror': getattr(client, 'active_mirror', ''),
+            'cover_url': _abs_url(meta.cover_url, domain),
+            'active_mirror': domain,
             'volumes': volumes,
         }
     finally:

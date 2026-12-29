@@ -3,11 +3,14 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import gc
+import hashlib
+import ipaddress
 import json
 import logging
 import os
 import re
 import shutil
+import socket
 import threading
 import zipfile
 import time
@@ -15,9 +18,10 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -41,10 +45,15 @@ OUTPUT_DIR = OUTPUT_DIRS['jm']  # 兼容旧代码引用
 IMAGES_DIR = _env_dir('JM_IMAGES_DIR', DOWNLOAD_ROOT / 'images')
 WORK_DIR = _env_dir('JM_WORK_DIR', DOWNLOAD_ROOT / 'work')
 STATIC_DIR = Path(__file__).resolve().parent / 'static'
+COVER_CACHE_DIR = DOWNLOAD_ROOT / '.cover_cache'
 IDLE_GC_SECONDS = max(5, int(os.getenv('IDLE_GC_SECONDS', '30')))
 
-for _dir in (*OUTPUT_DIRS.values(), IMAGES_DIR, WORK_DIR):
+for _dir in (*OUTPUT_DIRS.values(), IMAGES_DIR, WORK_DIR, COVER_CACHE_DIR):
     _dir.mkdir(parents=True, exist_ok=True)
+
+# JM 详情（页数/作者）轻量缓存，避免懒加载封面角标时重复请求
+JM_DETAIL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+JM_DETAIL_CACHE_TTL = 900
 
 app = FastAPI(title='书漫下载器 CB-downloader')
 app.mount('/static', StaticFiles(directory=str(STATIC_DIR)), name='static')
@@ -360,6 +369,11 @@ class ZlibSearchRequest(BaseModel):
     query: str
     format: str = 'epub'
     limit: int = 20
+
+
+class JmSearchRequest(BaseModel):
+    keyword: str
+    page: int = 1
 
 
 # ---- 工具函数 ---------------------------------------------------------------
@@ -824,6 +838,112 @@ def idle_gc_loop() -> None:
 threading.Thread(target=idle_gc_loop, name='idle-gc', daemon=True).start()
 
 
+# ---- 搜索与封面代理 ---------------------------------------------------------
+
+def _jm_query_option() -> Any:
+    """搜索/封面/详情用的轻量 option，不改动下载任务的共享登录态。"""
+    option = load_jmcomic().JmOption.default()
+    apply_auth(option)
+    return option
+
+
+def _jm_detail_info(aid: str) -> dict[str, Any]:
+    """取 JM 本子详情；search 接口不带页数，详情页才返回 page_count。"""
+    now = time.time()
+    cached = JM_DETAIL_CACHE.get(aid)
+    if cached and now - cached[0] < JM_DETAIL_CACHE_TTL:
+        return cached[1]
+    client = _jm_query_option().new_jm_client()
+    detail = client.get_album_detail(aid)
+    info = {
+        'id': str(aid),
+        'title': detail.name,
+        'authors': list(detail.authors or []),
+        'pages': int(detail.page_count or 0) or None,
+        'tags': list(detail.tags or []),
+    }
+    if len(JM_DETAIL_CACHE) > 500:
+        JM_DETAIL_CACHE.clear()
+    JM_DETAIL_CACHE[aid] = (now, info)
+    return info
+
+
+def _jm_cover_bytes(aid: str) -> bytes | None:
+    """下载 JM 缩略封面（_3x4）并缓存到隐藏目录，不进入成品/历史扫描。"""
+    tmp = COVER_CACHE_DIR / f'jm_{aid}.jpg'
+    if tmp.exists() and tmp.stat().st_size > 100:
+        return tmp.read_bytes()
+    client = _jm_query_option().new_jm_client()
+    try:
+        client.download_album_cover(aid, str(tmp), size='_3x4')
+        return tmp.read_bytes() if tmp.exists() and tmp.stat().st_size > 100 else None
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        return None
+
+
+def _allowed_cover_host(site: str, host: str) -> bool:
+    host = host.lower().rstrip('.')
+    if site == 'kmoe':
+        try:
+            import kmoe.constants as kc
+            domains = set(kc.MIRROR_DOMAINS)
+        except Exception:
+            domains = {'kxx.moe', 'kzz.moe', 'koz.moe'}
+        return any(host == d or host.endswith('.' + d) for d in domains)
+
+    from . import zlib_adapter as za
+    domains = set(za.SEED_API_HOSTS) | set(za.DISCOVERY_HOSTS) | {za.CONTENT_DOMAIN}
+    domains |= set(za._domains_cache.get('hosts') or [])
+    domains |= set(za._domains_cache.get('domains') or [])
+    if any(host == d or host.endswith('.' + d) for d in domains if d):
+        return True
+    # Z-Library 封面常挂在内容域或 CDN 上，域名会不定期更换
+    return bool(re.search(r'(^|\.)(z-?library|zlib|z-lib)', host))
+
+
+def _validate_cover_url(site: str, url: str) -> str:
+    parsed = urlparse((url or '').strip())
+    if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password:
+        raise HTTPException(status_code=400, detail='非法封面地址')
+    host = parsed.hostname
+    if not _allowed_cover_host(site, host):
+        raise HTTPException(status_code=400, detail='封面域名不在允许列表')
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail='封面域名解析失败') from exc
+    for family, _type, _proto, _canon, sockaddr in infos:
+        try:
+            if not ipaddress.ip_address(sockaddr[0]).is_global:
+                raise HTTPException(status_code=400, detail='禁止访问内网地址')
+        except ValueError:
+            raise HTTPException(status_code=400, detail='非法封面地址') from None
+    return parsed.geturl()
+
+
+def _remote_cover_bytes(site: str, url: str) -> tuple[bytes, str]:
+    safe_url = _validate_cover_url(site, url)
+    key = hashlib.sha256(safe_url.encode('utf-8')).hexdigest()[:24]
+    cache = COVER_CACHE_DIR / f'{site}_{key}.img'
+    if cache.exists() and cache.stat().st_size > 100:
+        return cache.read_bytes(), 'image/jpeg'
+    import httpx
+    with httpx.Client(
+        headers={'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                              'AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36'},
+        follow_redirects=False, timeout=8.0,
+    ) as client:
+        response = client.get(safe_url)
+    if response.status_code >= 400 or response.is_redirect:
+        raise HTTPException(status_code=404, detail='封面不可用')
+    media = (response.headers.get('content-type') or '').split(';', 1)[0].strip().lower()
+    if not media.startswith('image/') or len(response.content) > 4 * 1024 * 1024:
+        raise HTTPException(status_code=404, detail='封面不可用')
+    cache.write_bytes(response.content)
+    return response.content, media
+
+
 # ---- 路由 -------------------------------------------------------------------
 
 @app.get('/', response_class=HTMLResponse)
@@ -1030,6 +1150,77 @@ async def test_auth() -> dict[str, Any]:
     return await test_account(acc['id'])
 
 
+# JM 简单搜索（关键词 / 车号，混搜标题、作者、标签）
+@app.post('/api/jm/search')
+async def jm_search(req: JmSearchRequest) -> dict[str, Any]:
+    keyword = (req.keyword or '').strip()
+    if not keyword:
+        raise HTTPException(status_code=400, detail='请输入搜索关键词或车号')
+    page = max(1, int(req.page or 1))
+
+    def run() -> dict[str, Any]:
+        client = _jm_query_option().new_jm_client()
+        sp = client.search(keyword, page=page, main_tag=0, order_by='mr',
+                           time='', category='', sub_category=None)
+        items = []
+        for aid, info in sp.content:
+            category = info.get('category')
+            items.append({
+                'id': str(aid),
+                'title': str(info.get('name') or ''),
+                'author': str(info.get('author') or ''),
+                'category': (category.get('title') or '') if isinstance(category, dict) else '',
+                'tags': list(info.get('tags') or []),
+                'pages': None,  # 搜索列表不返回页数，前端按卡片懒加载 /api/jm/detail
+                'cover': f'/api/cover?site=jm&id={aid}',
+            })
+        return {
+            'results': items,
+            'total': int(sp.total or 0),
+            'total_pages': max(1, int(sp.page_count or 1)),
+            'current_page': page,
+        }
+
+    return await asyncio.to_thread(run)
+
+
+@app.get('/api/jm/detail/{album_id}')
+async def jm_detail(album_id: str) -> dict[str, Any]:
+    """供搜索结果卡片懒加载总页数等详情。"""
+    if not re.fullmatch(r'\d+', album_id or ''):
+        raise HTTPException(status_code=400, detail='非法 JM 车号')
+    try:
+        return await asyncio.to_thread(_jm_detail_info, album_id)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# 统一封面代理：JM 由车号生成，KMoe / Z-Library 走白名单代理并缓存
+@app.get('/api/cover')
+async def get_cover(site: str, id: str = '', url: str = '') -> Response:
+    site = (site or '').lower()
+    if site == 'jm':
+        if not re.fullmatch(r'\d+', id or ''):
+            raise HTTPException(status_code=400, detail='非法 JM 车号')
+        data = await asyncio.to_thread(_jm_cover_bytes, id)
+        if not data:
+            raise HTTPException(status_code=404, detail='封面获取失败')
+        return Response(data, media_type='image/jpeg',
+                        headers={'Cache-Control': 'public, max-age=86400'})
+    if site not in ('kmoe', 'zlib'):
+        raise HTTPException(status_code=400, detail='未知站点')
+    if not url:
+        raise HTTPException(status_code=404, detail='缺少封面地址')
+    try:
+        data, media = await asyncio.to_thread(_remote_cover_bytes, site, url)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=404, detail=f'封面获取失败：{exc}') from exc
+    return Response(data, media_type=media,
+                    headers={'Cache-Control': 'public, max-age=86400'})
+
+
 # KMoe 搜索
 @app.post('/api/kmoe/search')
 async def kmoe_search(req: KmoeSearchRequest) -> dict[str, Any]:
@@ -1148,8 +1339,8 @@ def list_history() -> list[dict[str, Any]]:
 
 
 @app.delete('/api/history')
-def clear_history() -> dict[str, Any]:
-    return {'ok': True, 'deleted': history.clear()}
+def clear_history(site: str | None = None) -> dict[str, Any]:
+    return {'ok': True, 'deleted': history.clear(site)}
 
 
 @app.delete('/api/history/{record_id}')
