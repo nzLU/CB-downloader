@@ -431,15 +431,6 @@ def build_option(fmt: str, image_format: str, job_id: str) -> Any:
 _shared_option: Any = None
 
 
-def zip_extra(scope: str, out_dir: Path | None = None):
-    jm = load_jmcomic()
-    rule = '[JM{Aid}] {Atitle}' if scope == 'album' else '[JM{Pid}] {Ptitle}'
-    return jm.Feature.export_zip(
-        zip_dir=str(out_dir or output_dir_for('jm')), suffix='cbz',
-        filename_rule=rule, delete_original_file=True,
-    )
-
-
 def expand_album_to_photos(option: Any, album_ids: list[str]) -> list[str]:
     client = option.new_jm_client()
     result: list[str] = []
@@ -469,59 +460,123 @@ def _safe_name(value: str) -> str:
     return re.sub(r'[\\/:*?"<>|]+', '_', str(value)).strip() or 'unnamed'
 
 
-def _jm_meta(meta: tuple[str, str, str, int]) -> tuple[str, str, str, str, int]:
-    """把 JM 详情整理成 (文件夹名, 作品名, 标题, 作者, 序号)。
+JM_IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.gif')
 
-    文件夹名格式：[JM号] 作品名-作者；整本与分话都按作品聚合。
+
+def _collect_images(root: Path) -> list[Path]:
+    """按自然序收集一个下载目录里的图片（忽略元数据文件）。"""
+    files = [p for p in root.rglob('*')
+             if p.is_file() and p.suffix.lower() in JM_IMAGE_EXTS]
+    def sort_key(p: Path):
+        rel = p.relative_to(root)
+        parts = []
+        for seg in (*rel.parts[:-1], p.stem):
+            nums = re.findall(r'\d+', seg)
+            parts.append((int(nums[0]) if nums else 0, seg.lower()))
+        return parts
+    return sorted(files, key=sort_key)
+
+
+def _jm_chapter_dir(title: str, idx: int) -> str:
+    """CBZ 内部话目录名：简短、有序、无长标题。"""
+    clean = re.sub(r'[\\/:*?"<>|\r\n\t]+', ' ', str(title or '')).strip()
+    clean = re.sub(r'\[[^\]]{0,40}\]', ' ', clean)  # 去掉汉化组等方括号标注
+    clean = re.sub(r'\s+', ' ', clean).strip()
+    if len(clean) > 16:
+        clean = clean[:16].rstrip()
+    return f'{idx:03d}' + (f'_{clean}' if clean else '')
+
+
+def _common_prefix(values: list[str]) -> str:
+    if not values:
+        return ''
+    prefix = values[0]
+    for text in values[1:]:
+        i = 0
+        while i < min(len(prefix), len(text)) and prefix[i] == text[i]:
+            i += 1
+        prefix = prefix[:i]
+        if not prefix:
+            break
+    return re.sub(r'[\s\[\]（）()·\-_—,，、]+$', '', prefix).strip()[:40]
+
+
+def _write_jm_cbz(dest: Path, entries: list[dict[str, Any]], series: str,
+                  title: str, writer: str, number: int, subfolders: bool) -> None:
+    """把已下载的图片按短名写入 CBZ，并附一份 ComicInfo.xml。"""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix('.cbz.tmp')
+    try:
+        with zipfile.ZipFile(tmp, 'w', zipfile.ZIP_DEFLATED) as out:
+            for idx, item in enumerate(entries, 1):
+                folder = (_jm_chapter_dir(item['title'], idx) + '/') if subfolders else ''
+                for page_no, img in enumerate(item['images'], 1):
+                    arcname = f'{folder}{page_no:05d}{img.suffix.lower()}'
+                    out.write(img, arcname)
+            out.writestr('ComicInfo.xml', _jm_comicinfo(series, title, writer, number))
+        tmp.replace(dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _pack_jm_downloads(root: Path, details: dict[str, dict[str, Any]],
+                       order: list[str], out_root: Path, granular: str) -> None:
+    """把本次 JM 任务下载的图片打包成 CBZ。
+
+    granular == 'album': 所有话合并为一个 CBZ，内部按话建简短名子目录；
+    granular == 'chapter': 每话单独一个 CBZ，内部扁平短名。
     """
-    series, title, writer, number = meta[:4]
-    jm_id = str(meta[4]) if len(meta) > 4 else ''
-    folder = f'[JM{jm_id}] {series}-{writer}' if jm_id else f'{series}-{writer}'
-    return folder, series, title, writer, number
+    from collections import Counter
+    entries = []
+    for key in order:
+        info = details.get(key) or {}
+        images = _collect_images(root / key)
+        if images:
+            entries.append({'key': key, 'title': info.get('title') or key,
+                            'images': images, 'index': info.get('index') or 0})
+    if not entries:
+        raise ValueError('没有下载到可打包的图片')
 
+    works = Counter()
+    writers = Counter()
+    for e in entries:
+        info = details.get(e['key']) or {}
+        for w in (info.get('works') or []):
+            if w:
+                works[str(w).strip()] += 1
+        author = str(info.get('writer') or '').strip()
+        if author:
+            writers[author] += 1
+    titles = [e['title'] for e in entries]
+    series = (works.most_common(1)[0][0] if works else '') or _common_prefix(titles) or titles[0][:40]
+    writer = writers.most_common(1)[0][0] if writers else ''
+    first_id = order[0].split('_', 1)[-1]
+    folder = f'[JM{first_id}] {series}-{writer}' if writer else f'[JM{first_id}] {series}'
+    dest_dir = out_root / _safe_name(folder)
 
-def _patch_jm_comicinfo(meta_map: dict[str, tuple], before: dict[str, float],
-                        out_root: Path | None = None) -> None:
-    """下载完成后处理新增的 JM cbz：
-
-    1) 只追加 ComicInfo.xml（不重压图片）；
-    2) 按新命名规则重命名并移入作品目录：[JM号] 作品名-作者 / 作品名-序号.cbz。
-    """
-    out_root = out_root or output_dir_for('jm')
-    after = _snapshot_files()
-    new_files = [
-        Path(p) for p, m in after.items()
-        if p.lower().endswith('.cbz') and (p not in before or before[p] != m)
-    ]
-    for cbz in new_files:
-        match = re.search(r'\[JM(\d+)\]', cbz.name)
-        if not match:
-            continue
-        meta = meta_map.get(match.group(1))
-        if not meta:
-            continue
-        try:
-            folder, series, title, writer, number = _jm_meta(meta)
-            dest_dir = out_root / _safe_name(folder)
-            dest_dir.mkdir(parents=True, exist_ok=True)
+    if granular == 'chapter':
+        for idx, e in enumerate(entries, 1):
+            info = details.get(e['key']) or {}
+            number = int(info.get('index') or idx)
             dest = dest_dir / f'{_safe_name(series)}-{number}.cbz'
-
-            # 先把 ComicInfo.xml 追加进 zip（'a' 模式，不动已有图片数据）
-            with zipfile.ZipFile(cbz, 'a', zipfile.ZIP_DEFLATED) as out:
-                if 'ComicInfo.xml' not in out.namelist():
-                    out.writestr('ComicInfo.xml', _jm_comicinfo(series, title, writer, number))
-
-            if cbz.resolve() != dest.resolve():
-                if dest.exists():
-                    dest.unlink()
-                try:
-                    cbz.replace(dest)
-                except OSError:
-                    shutil.copy2(cbz, dest)
-                    cbz.unlink()
-            job_log(f'整理完成：{dest.relative_to(out_root)}')
-        except Exception as exc:
-            job_log(f'整理 JM 文件失败（不影响下载）：{cbz.name} - {exc}')
+            _write_jm_cbz(dest, [e], series, e['title'], writer, number, False)
+            job_log(f'打包完成：{dest.relative_to(out_root)}（{len(e["images"])} 页）')
+    else:
+        # 按作品标签分组，避免一次选中不同作品时被混进同一个 CBZ
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for e in entries:
+            info = details.get(e['key']) or {}
+            ws = [str(w).strip() for w in (info.get('works') or []) if str(w).strip()]
+            groups.setdefault(ws[0] if ws else series, []).append(e)
+        for group_series, items in groups.items():
+            first_id = items[0]['key'].split('_', 1)[-1]
+            g_folder = (f'[JM{first_id}] {group_series}-{writer}' if writer
+                        else f'[JM{first_id}] {group_series}')
+            g_dir = out_root / _safe_name(g_folder)
+            dest = g_dir / f'{_safe_name(group_series)}.cbz'
+            _write_jm_cbz(dest, items, group_series, items[0]['title'], writer, 1, True)
+            total = sum(len(x['images']) for x in items)
+            job_log(f'打包完成：{dest.relative_to(out_root)}（{len(items)} 话 / 共 {total} 页）')
 
 
 def run_jm_job(job_id: str, req: dict[str, Any]) -> None:
@@ -531,6 +586,7 @@ def run_jm_job(job_id: str, req: dict[str, Any]) -> None:
         raise ValueError('没有解析到有效的 JM ID')
 
     fmt = req['format']
+    granular = req.get('granularity') or 'album'
     job_log(f'任务开始：{req["ids"]} | 格式 {fmt} | 本子 {len(albums)} 个 / 章节 {len(photos)} 个')
     acc = active_jm()
     if acc:
@@ -538,43 +594,53 @@ def run_jm_job(job_id: str, req: dict[str, Any]) -> None:
         accounts.touch(acc['id'])
 
     option = build_option(fmt, req.get('image_format', 'jpg'), job_id)
-    if fmt == 'cbz' and req.get('granularity') == 'chapter' and albums:
+    if fmt == 'cbz' and granular == 'chapter' and albums:
         job_log('按章打包：正在展开本子的章节列表...')
         photos = expand_album_to_photos(option, albums) + photos
         albums = []
 
     jm_out = output_dir_for('jm')
-    # value: (作品名, 标题, 作者, 序号, 作品JM号)；作品JM号把同一本的各话归到同一目录
-    meta_map: dict[str, tuple] = {}
-    before = _snapshot_files() if fmt == 'cbz' else {}
+    work_root = WORK_DIR / job_id / 'jm'
+    details: dict[str, dict[str, Any]] = {}
     if fmt == 'cbz':
-        # 下载前取详情，供打包后写元数据与按作品重命名归档
         try:
             client = option.new_jm_client()
             for aid in albums:
                 detail = client.get_album_detail(aid)
-                writer = ', '.join(detail.authors or [])
-                meta_map[aid] = (detail.title, detail.title, writer, 1, aid)
+                details[f'album_{aid}'] = {
+                    'title': detail.title, 'writer': ', '.join(detail.authors or []),
+                    'works': list(detail.works or []), 'album_id': aid, 'index': 1,
+                }
             for pid in photos:
                 detail = client.get_photo_detail(pid)
-                series = getattr(detail, 'from_album', None)
-                series_title = series.title if series else detail.title
-                album_id = getattr(series, 'id', None) or pid
-                writer = detail.author or ''
-                meta_map[pid] = (series_title, detail.title, writer,
-                                 int(getattr(detail, 'index', 0) or 0), album_id)
+                album = getattr(detail, 'from_album', None)
+                details[f'photo_{pid}'] = {
+                    'title': detail.title, 'writer': detail.author or '',
+                    'works': list(getattr(album, 'works', None) or []) if album else [],
+                    'album_id': str(getattr(album, 'id', None) or pid),
+                    'index': int(getattr(detail, 'index', 0) or 0),
+                }
         except Exception as exc:
             job_log(f'获取 JM 元数据失败（不影响下载）：{exc}')
 
-    for aid in albums:
-        job_log(f'下载本子 JM{aid}')
-        jm.download_album(aid, option, extra=zip_extra('album', jm_out) if fmt == 'cbz' else None)
-    for pid in photos:
-        job_log(f'下载章节 JM{pid}')
-        jm.download_photo(pid, option, extra=zip_extra('photo', jm_out) if fmt == 'cbz' else None)
+    order: list[str] = []
+    for kind, ids in (('album', albums), ('photo', photos)):
+        for item_id in ids:
+            key = f'{kind}_{item_id}'
+            order.append(key)
+            if fmt == 'cbz':
+                option.dir_rule.base_dir = str(work_root / key)
+            job_log(f'下载{"本子" if kind == "album" else "章节"} JM{item_id}')
+            if kind == 'album':
+                jm.download_album(item_id, option)
+            else:
+                jm.download_photo(item_id, option)
 
-    if fmt == 'cbz' and meta_map:
-        _patch_jm_comicinfo(meta_map, before, jm_out)
+    if fmt == 'cbz':
+        try:
+            _pack_jm_downloads(work_root, details, order, jm_out, granular)
+        finally:
+            shutil.rmtree(WORK_DIR / job_id, ignore_errors=True)
 
 
 def run_kmoe_job(job_id: str, req: dict[str, Any]) -> None:

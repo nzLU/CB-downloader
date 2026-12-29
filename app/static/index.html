@@ -243,8 +243,9 @@ details.card > summary { cursor: pointer; font-weight: 600; font-size: 15px; }
       </div>
       <div class="row" id="cbzOptions">
         <div><label for="imageFormat">CBZ 包内图片</label><select id="imageFormat"><option value="jpg">JPG（推荐）</option><option value="webp">WEBP（体积更小）</option></select></div>
-        <div><label for="granularity">打包粒度</label><select id="granularity"><option value="album">整本一个包（保留章节文件夹）</option><option value="chapter">每章一个包</option></select></div>
+        <div><label for="granularity">打包粒度</label><select id="granularity"><option value="album">合并一个包（内部按话分文件夹）</option><option value="chapter">每话一个包（扁平短名）</option></select></div>
       </div>
+      <div class="hint">JM 默认把本次选中的车号合并成一个 CBZ，包内每话一个简短名文件夹（如 <code>001_第01话</code>），图片统一 <code>00001.jpg</code> 短名，并附一份 <code>ComicInfo.xml</code>；外层目录为 <code>[JM号] 作品名-作者</code>。</div>
     </div>
 
     <button id="submitBtn">开始下载</button>
